@@ -30,9 +30,14 @@ tasks:
       - defer: '{{.CARGO_CMD}} clean --target-dir {{.SANDBOX}}'
       - cmd: '{{.CARGO_CMD}} fmt --check'
         if: '{{or (eq .MODE "check") (eq .MODE "verify")}}'
-      - cmd: '{{.CARGO_CMD}} clippy --locked --all-targets -- -D warnings'
+      - cmd: '{{.CARGO_CMD}} clippy --release --locked --all-targets -- -D warnings'
         if: '{{or (eq .MODE "check") (eq .MODE "verify")}}'
-      - cmd: '{{.CARGO_CMD}} test --locked'
+      - cmd: |
+          if [ -n "${MNEMO_TEST_GGUF:-}" ]; then
+            {{.CARGO_CMD}} test --release --locked -- --include-ignored
+          else
+            {{.CARGO_CMD}} test --release --locked
+          fi
         if: '{{or (eq .MODE "test") (eq .MODE "verify")}}'
       - cmd: '{{.CARGO_CMD}} build --locked --release'
         if: '{{or (eq .MODE "build") (eq .MODE "verify")}}'

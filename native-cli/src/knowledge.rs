@@ -26,22 +26,15 @@ pub fn index(db: &Connection, id: i64) -> Result<()> {
     )?;
     Ok(())
 }
-pub fn search(db: &Connection, s: &str, q: &str, mode: &str) -> Result<Value> {
-    ensure!(mode != "vector", "model_unavailable");
+pub fn keyword_ids(db: &Connection, s: &str, q: &str) -> Result<Vec<i64>> {
     let query = split(q)
         .iter()
         .map(|w| format!("\"{}\"", w.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(" OR ");
     ensure!(!query.is_empty(), "invalid_query");
-    let hits = rows(
-        db,
-        "SELECT id,c.title,c.summary,c.version FROM search_index f JOIN current_item c ON f.rowid=c.id WHERE search_index MATCH ? AND scope=? AND state='active' ORDER BY bm25(search_index,5,3,1,3,2),id",
-        params![query, s],
-    )?;
-    Ok(
-        json!({"data":hits,"requested_mode":mode,"effective_mode":"fts","degraded_reason":(mode=="hybrid").then_some("model_unavailable")}),
-    )
+    Ok(db.prepare("SELECT c.id FROM search_index f JOIN current_item c ON f.rowid=c.id WHERE search_index MATCH ? AND scope=? AND state='active' ORDER BY bm25(search_index,5,3,1,3,2),c.id")?
+        .query_map(params![query,s],|row|row.get(0))?.collect::<rusqlite::Result<_>>()?)
 }
 pub fn check(db: &Connection, s: &str, id: i64, version: i64) -> Result<()> {
     let v = one(

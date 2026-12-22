@@ -23,6 +23,7 @@ targets:
     info:
       path: Host.plist
       properties:
+        MnemoGroup: $(DEVELOPMENT_TEAM).com.zimoos.mnemo.delivery
         LSUIElement: true
         CFBundleDisplayName: Mnemo
         CFBundleURLTypes:
@@ -40,9 +41,10 @@ targets:
     info:
       path: Provider.plist
       properties:
+        MnemoGroup: $(DEVELOPMENT_TEAM).com.zimoos.mnemo.delivery
         CFBundleDisplayName: Mnemo
         NSExtension:
           NSExtensionPointIdentifier: com.apple.fileprovider-nonui
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).Provider
-          NSExtensionFileProviderDocumentGroup: YOURTEAMID.com.zimoos.mnemo.delivery
+          NSExtensionFileProviderDocumentGroup: $(DEVELOPMENT_TEAM).com.zimoos.mnemo.delivery
           NSExtensionFileProviderSupportsEnumeration: true

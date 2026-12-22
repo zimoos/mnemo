@@ -8,21 +8,27 @@ Mnemo 仅支持 macOS。源码构建需要 Rust、Xcode 命令行工具和 CMake
 
 ```sh
 cd native-cli
-cargo build --locked --release
-./target/release/mnemo --help
+task verify
+./dist/mnemo --help
 ```
 
-开发者也可用 `task verify` 完成检查、测试和构建，自动清理临时产物，保留 `dist/mnemo`。
+使用 [Task](https://taskfile.dev/) 完成检查、测试和构建，自动清理临时产物，保留 `dist/mnemo`。也可直接运行 `cargo build --locked --release`，产物在 `target/release/`，需自行清理。
 
 [CLI 使用说明](native-cli/README.md) · [MIT 许可证](LICENSE)
 
 ## 存储与检索
 
-Rust 和 clap 提供命令行接口，内嵌 SQLite FTS5 配合 jieba-rs 实现中文全文检索。CLI 通过内嵌的 llama.cpp 和 Metal 在本机生成 1024 维向量。全文检索不依赖模型，向量索引和语义检索尚未接入。
+Rust 和 clap 提供命令行接口，内嵌 SQLite FTS5 配合 jieba-rs 实现中文全文检索。llama.cpp 和 Metal 在本机生成 1024 维向量。搜索默认融合关键词与语义排名。缺少模型时照常使用全文检索，并在结果中标明原因。
 
 将 [Qwen3-Embedding-0.6B-Q4_K_M.gguf](https://cdn.zimoos.com/mnemo/models/Qwen3-Embedding-0.6B-Q4_K_M.gguf) 放入所选知识库的 `models/` 目录。`mnemo model status` 会自动识别已放好的文件，无需导入或登记。详见[本地推理](native-cli/README.md#本地推理)。
 
-普通库明文存储，默认目录为 `~/.mnemo-core`。请勿存入密钥、真实证件或其他敏感材料。
+也可以运行 `mnemo model download` 从自有 CDN 断点续传，随后用 `mnemo model index` 为当前范围补建索引。系统按内容相似度建立关系，疑似重复、已标记的冲突和负面反馈可用 `mnemo review` 查看，由使用者决定如何处理。
+
+普通库明文存储，默认目录为 `~/.mnemo-core`。请勿把密钥、真实证件或其他敏感材料写入普通库。
+
+## Agent 接入
+
+`mnemo mcp --offline` 以标准输入输出提供 [MCP 工具](native-cli/README.md#agent-接入)，可挂接多个客户端。每个进程固定知识库、作用域和调用者。去掉 `--offline` 后，首次缺少模型时会在后台下载约 639 MB 的权重。普通 CLI 命令仅在显式执行 `model download` 时联网下载。
 
 ## Bench · 向量模型选型
 
@@ -44,4 +50,4 @@ Rust 和 clap 提供命令行接口，内嵌 SQLite FTS5 配合 jieba-rs 实现�
 
 ## macOS 单文件交付
 
-[独立的 macOS 示例](mac-delivery/README.md) 使用 Touch ID 和 File Provider，让用户在系统文件选择器中看到本次申请的一份合成样本。示例与普通库分开运行，尚未实现加密保险库或 Agent 进程隔离。
+[保险箱组件](mac-delivery/README.md) 用 Apple Encrypted Archive 加密文件，由系统钥匙串管理每份文件的密钥。用户通过 Mac 本机验证后，File Provider 在文件选择器中提供本次申请的一份材料，授权期 180 秒。Agent 工具只返回别名、标识和状态，具备桌面或文件系统访问权的其他程序仍可能看到已授权的文件。

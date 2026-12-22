@@ -1,0 +1,68 @@
+version: '3'
+tasks:
+  verify:
+    desc: Check native file encryption and compile host and provider without signing
+    cmds:
+      - task: build
+        vars: { SIGN: 'no' }
+
+  package:
+    desc: Export the signed companion next to dist/mnemo without installing it
+    requires:
+      vars: [TEAM_ID]
+    cmds:
+      - task: build
+        vars: { SIGN: 'yes' }
+
+  build:
+    internal: true
+    vars:
+      BUILD:
+        sh: mktemp -d "$TMPDIR/mnemo-native.XXXXXXXXXX"
+    preconditions:
+      - test -n "$TMPDIR" && test -d "{{.BUILD}}" && test "$(basename "{{.BUILD}}" | cut -c1-13)" = "mnemo-native."
+    cmds:
+      - defer: /usr/bin/find "{{.BUILD}}" -depth -delete
+      - swiftc App/Archive.swift Tests/main.swift -o "{{.BUILD}}/archive-check"
+      - '"{{.BUILD}}/archive-check"'
+      - xcodegen generate
+      - |
+        set -eu
+        b="{{.BUILD}}"
+        xcodebuild -quiet -project MnemoDelivery.xcodeproj -scheme MnemoDelivery -configuration Release \
+          -derivedDataPath "$b/derived" -archivePath "$b/Mnemo.xcarchive" \
+          -destination 'generic/platform=macOS' DEVELOPMENT_TEAM="{{.TEAM_ID | default "YOURTEAMID"}}" CODE_SIGNING_ALLOWED=NO archive
+        if [ "{{.SIGN}}" = no ]; then exit 0; fi
+        team="{{.TEAM_ID}}"
+        host="$b/Mnemo.xcarchive/Products/Applications/MnemoDelivery.app"
+        # Preserve both targets' entitlement requests for Xcode's automatic
+        # Developer ID export without registering the build Mac as a device.
+        for name in Provider Host; do
+          target="$host"
+          if [ "$name" = Provider ]; then target="$host/Contents/PlugIns/MnemoProvider.appex"; fi
+          sed 's/$(AppIdentifierPrefix)/'"$team"'./g;s/$(PRODUCT_BUNDLE_IDENTIFIER)/com.zimoos.mnemo.delivery/g;s/$(DEVELOPMENT_TEAM)/'"$team"'/g' "$name.entitlements" >"$b/$name.plist"
+          codesign --force -s - --options runtime --entitlements "$b/$name.plist" "$target"
+        done
+        plutil -create xml1 "$b/export.plist"
+        plutil -insert teamID -string "$team" "$b/export.plist"
+        plutil -insert method -string developer-id "$b/export.plist"
+        plutil -insert signingStyle -string automatic "$b/export.plist"
+        xcodebuild -exportArchive -archivePath "$b/Mnemo.xcarchive" -exportPath "$b/out" \
+          -exportOptionsPlist "$b/export.plist" -allowProvisioningUpdates
+        app="$b/out/MnemoDelivery.app"
+        codesign --verify --deep --strict "$app"
+        codesign -d --entitlements - "$app" | grep -q 'keychain-access-groups'
+        test -f "$app/Contents/embedded.provisionprofile"
+        probe="$b/Verify.app"
+        ditto "$app" "$probe"
+        codesign -d --entitlements :- "$app" >"$b/check.plist"
+        group="$team.com.zimoos.mnemo.delivery.check"
+        /usr/libexec/PlistBuddy -c "Set :com.apple.security.application-groups:0 $group" "$b/check.plist"
+        plutil -replace MnemoGroup -string "$group" "$probe/Contents/Info.plist"
+        swiftc App/Keys.swift Share.swift Tests/Keychain/main.swift -o "$probe/Contents/MacOS/MnemoDelivery"
+        identity=$(codesign -dv --verbose=4 "$app" 2>&1 | sed -n 's/^Authority=\(Developer ID Application: .*\)/\1/p')
+        test -n "$identity"
+        codesign --force --options runtime -s "$identity" --entitlements "$b/check.plist" --timestamp=none "$probe"
+        "$probe/Contents/MacOS/MnemoDelivery"
+        mkdir -p ../native-cli/dist
+        ditto "$app" ../native-cli/dist/MnemoDelivery.app
