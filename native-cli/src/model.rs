@@ -38,7 +38,15 @@ fn inspect(path: &Path) -> Result<&'static str> {
     })
 }
 
-pub fn run(root: &Path, action: &ModelCommand) -> Result<Value> {
+pub fn check(root: &Path) -> Result<()> {
+    match inspect(&root.join("models").join(NAME))? {
+        "missing" => bail!("model_unavailable"),
+        "invalid" => bail!("model_invalid"),
+        _ => Ok(()),
+    }
+}
+
+pub fn run(root: &Path, action: &ModelCommand, compute: &crate::Compute) -> Result<Value> {
     let dir = root.join("models");
     fs::create_dir_all(&dir)?;
     let path = dir.join(NAME);
@@ -57,7 +65,7 @@ pub fn run(root: &Path, action: &ModelCommand) -> Result<Value> {
             }
             let input = io::read_to_string(io::stdin().lock())?;
             ensure!(!input.trim().is_empty(), "empty_input");
-            let vector = Qwen::load(&path)?.embed(&input)?;
+            let vector = compute.embed(root, &input, false)?;
             Ok(json!({"model": NAME,"dimensions":vector.len(),"embedding":vector}))
         }
     }
@@ -149,7 +157,7 @@ use std::sync::Arc;
 #[derive(Default)]
 pub struct Session(Option<Cached>);
 struct Cached {
-    stamp: (u64, u64, i64, i64, u64),
+    verified: std::collections::VecDeque<(u64, u64, i64, i64, u64)>,
     engine: Arc<Qwen>,
 }
 impl Session {
@@ -173,16 +181,24 @@ impl Session {
             meta.len(),
         );
         if let Some(cached) = cache.as_ref()
-            && cached.stamp == stamp
+            && cached.verified.contains(&stamp)
         {
             return Ok(cached.engine.clone());
         }
-        *cache = None;
         match inspect(&path)? {
             "ready" => {
+                // Every accepted file has the same pinned digest, including
+                // separate copies in different libraries.
+                if let Some(cached) = cache.as_mut() {
+                    if cached.verified.len() == 32 {
+                        cached.verified.pop_front();
+                    }
+                    cached.verified.push_back(stamp);
+                    return Ok(cached.engine.clone());
+                }
                 let engine = Arc::new(Qwen::load(&path)?);
                 *cache = Some(Cached {
-                    stamp,
+                    verified: [stamp].into(),
                     engine: engine.clone(),
                 });
                 Ok(engine)
@@ -193,10 +209,8 @@ impl Session {
     }
 }
 
-// Use macOS curl's retry, TLS and range support. The final name is published
-// only after a complete artifact passes the pinned digest.
+// Publish only after a complete artifact passes the pinned digest.
 pub fn download(root: &Path) -> Result<Value> {
-    use std::process::{Command, Stdio};
     let dir = root.join("models");
     fs::create_dir_all(&dir)?;
     let lock = File::options()
@@ -217,28 +231,15 @@ pub fn download(root: &Path) -> Result<Value> {
         }
     }
     if inspect(&partial)? != "ready" {
-        let status = Command::new("/usr/bin/curl")
-            .args([
-                "-q",
-                "--fail",
-                "--silent",
-                "--retry",
-                "3",
-                "--connect-timeout",
-                "15",
-                "--speed-time",
-                "60",
-                "--speed-limit",
-                "1024",
-                "--continue-at",
-                "-",
-                "--output",
-            ])
-            .arg(&partial)
-            .arg(format!("https://cdn.zimoos.com/mnemo/models/{NAME}"))
-            .stdin(Stdio::null())
-            .status()?;
-        ensure!(status.success(), "download_failed");
+        let mut result = Err(anyhow::anyhow!("download_failed"));
+        for delay in [0, 1, 2, 4] {
+            std::thread::sleep(std::time::Duration::from_secs(delay));
+            result = transfer(&partial);
+            if result.is_ok() {
+                break;
+            }
+        }
+        result.context("download_failed")?;
     }
     if inspect(&partial)? != "ready" {
         fs::remove_file(partial)?;
@@ -249,4 +250,54 @@ pub fn download(root: &Path) -> Result<Value> {
 }
 pub fn is_present(root: &Path) -> bool {
     root.join("models").join(NAME).is_file()
+}
+
+// Stream directly to disk. A disconnected MCP cannot orphan a network helper.
+fn transfer(partial: &Path) -> Result<()> {
+    use io::Read;
+    use std::time::Duration;
+    let offset = match partial.metadata() {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == ErrorKind::NotFound => 0,
+        Err(e) => return Err(e.into()),
+    };
+    if offset == SIZE {
+        return Ok(());
+    }
+    let mut request = ureq::get(format!("https://cdn.zimoos.com/mnemo/models/{NAME}"))
+        .config()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_per_read(Some(Duration::from_secs(60)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .build();
+    if offset > 0 {
+        request = request.header("Range", format!("bytes={offset}-"));
+    }
+    let mut response = request.call()?;
+    let resume = response.status() == 206;
+    if resume {
+        let range = format!("bytes {offset}-{}/{}", SIZE - 1, SIZE);
+        ensure!(
+            response
+                .headers()
+                .get("Content-Range")
+                .is_some_and(|h| h == range.as_str()),
+            "invalid_range"
+        );
+    } else {
+        ensure!(response.status() == 200, "download_failed");
+    }
+    let mut file = File::options()
+        .create(true)
+        .write(true)
+        .truncate(!resume)
+        .append(resume)
+        .open(partial)?;
+    let expected = if resume { SIZE - offset } else { SIZE };
+    let size = io::copy(
+        &mut response.body_mut().as_reader().take(expected + 1),
+        &mut file,
+    )?;
+    ensure!(size == expected, "download_failed");
+    Ok(())
 }

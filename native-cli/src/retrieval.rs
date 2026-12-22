@@ -1,10 +1,6 @@
 // SQLite stores only current normalized vectors. The primary key is also
 // the knowledge id; exact cosine ranking needs no separate index service.
-use crate::{
-    knowledge,
-    model::{Qwen, SHA256},
-    rows,
-};
+use crate::{knowledge, model::SHA256, rows};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -67,7 +63,21 @@ fn store(db: &mut Connection, s: &str, id: i64, version: i64, v: &[f32]) -> Resu
     Ok(true)
 }
 
-pub fn refresh(db: &mut Connection, s: &str, only: Option<i64>, model: &Qwen) -> Result<Value> {
+pub fn refresh(
+    db: &mut Connection,
+    s: &str,
+    only: Option<i64>,
+    root: &Path,
+    session: &crate::Compute,
+) -> Result<Value> {
+    // Claim the backlog before taking a snapshot. A second client will
+    // see committed embeddings instead of inferring the same revisions.
+    let claim = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join(".index.lock"))?;
+    claim.lock()?;
     let pending: Vec<(i64, i64)> = db
         .prepare(
             "SELECT c.id,c.version FROM current_item c LEFT JOIN embedding e
@@ -88,7 +98,7 @@ pub fn refresh(db: &mut Connection, s: &str, only: Option<i64>, model: &Qwen) ->
             )
             .optional()?;
         if let Some(text) = text {
-            let v = model.document(&text)?;
+            let v = session.embed(root, &text, true)?;
             indexed += usize::from(store(db, s, id, ver, &v)?);
         }
     }
@@ -96,7 +106,7 @@ pub fn refresh(db: &mut Connection, s: &str, only: Option<i64>, model: &Qwen) ->
 }
 
 pub fn search(
-    session: &mut crate::model::Session,
+    session: &crate::Compute,
     db: &mut Connection,
     root: &Path,
     s: &str,
@@ -109,9 +119,8 @@ pub fn search(
     let mut query_vector = None;
     if mode != "fts" {
         let result = (|| -> Result<_> {
-            let model = session.open(root)?;
-            let query = model.embed(q)?;
-            refresh(db, s, None, &model)?;
+            let query = session.embed(root, q, false)?;
+            refresh(db, s, None, root, session)?;
             Ok(query)
         })();
         match result {
@@ -132,7 +141,10 @@ pub fn search(
     };
     let mut ranks = HashMap::<i64, f64>::new();
     if effective != "vector" {
-        for (i, id) in knowledge::keyword_ids(db, s, q)?.into_iter().enumerate() {
+        for (i, id) in knowledge::keyword_ids(session, db, s, q)?
+            .into_iter()
+            .enumerate()
+        {
             ranks.insert(id, 1.0 / (61 + i) as f64);
         }
     }

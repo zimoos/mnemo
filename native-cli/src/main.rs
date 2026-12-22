@@ -1,4 +1,5 @@
 mod args;
+mod compute;
 mod files;
 mod knowledge;
 mod mcp;
@@ -8,6 +9,7 @@ mod vault;
 use anyhow::{Result, bail, ensure};
 use args::{Cli, Command};
 use clap::{Parser, ValueEnum};
+use compute::Compute;
 use rusqlite::{Connection, TransactionBehavior, params, types::ValueRef};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -45,12 +47,7 @@ enum Prepared {
 }
 
 // Keep file reads, model verification and inference outside SQLite's writer lock.
-fn prepare(
-    session: &mut model::Session,
-    db: &mut Connection,
-    root: &Path,
-    c: &mut Cli,
-) -> Result<Prepared> {
+fn prepare(session: &Compute, db: &mut Connection, root: &Path, c: &mut Cli) -> Result<Prepared> {
     let s = &c.scope;
     ensure!(c.sensitivity == "ordinary", "sensitive_unsupported");
     ensure!(
@@ -75,31 +72,37 @@ fn prepare(
             return retrieval::search(session, db, root, s, query, mode).map(Prepared::Complete);
         }
         Command::Model(args::ModelCommand::Index) => {
-            return retrieval::refresh(db, s, None, session.open(root)?.as_ref())
-                .map(Prepared::Complete);
+            model::check(root)?;
+            return retrieval::refresh(db, s, None, root, session).map(Prepared::Complete);
         }
         Command::Model(args::ModelCommand::Download) => {
             return model::download(root).map(Prepared::Complete);
         }
         Command::Vault(action) => return vault::run(db, s, action).map(Prepared::Complete),
-        Command::Model(action) => return model::run(root, action).map(Prepared::Complete),
+        Command::Model(action) => return model::run(root, action, session).map(Prepared::Complete),
         _ => (),
     }
     Ok(Prepared::Database(None))
 }
-fn execute(db: &Connection, root: &Path, c: &Cli, import: Option<files::Import>) -> Result<Value> {
+fn execute(
+    session: &Compute,
+    db: &Connection,
+    root: &Path,
+    c: &Cli,
+    import: Option<files::Import>,
+) -> Result<Value> {
     use Command::*;
     let s = &c.scope;
     match &c.cmd {
         Model(_) | Vault(_) | Search { .. } | Mcp { .. } => {
             unreachable!("handled before the write transaction")
         }
-        Create(f) => knowledge::save(db, s, None, f),
+        Create(f) => knowledge::save(session, db, s, None, f),
         Update {
             id,
             expected_version,
             fields,
-        } => knowledge::save(db, s, Some((*id, *expected_version)), fields),
+        } => knowledge::save(session, db, s, Some((*id, *expected_version)), fields),
         Get { id, version } => knowledge::get(db, s, *id, *version),
         History { id } => rows(
             db,
@@ -170,7 +173,7 @@ fn execute(db: &Connection, root: &Path, c: &Cli, import: Option<files::Import>)
             "SELECT id,name,size,path IS NOT NULL AS external FROM resource WHERE scope=? AND instr(lower(name),lower(?))>0 ORDER BY id",
             params![s, query.as_deref().unwrap_or("")],
         ),
-        RenameFile { id, name } => files::rename(db, s, *id, name),
+        RenameFile { id, name } => files::rename(session, db, s, *id, name),
         RemoveFile { id } => files::remove(db, s, *id),
         Link(l) | Unlink(l) => {
             let kind = l.kind.to_possible_value().unwrap();
@@ -220,7 +223,7 @@ fn library_path(dir: Option<std::path::PathBuf>) -> Result<std::path::PathBuf> {
             .join(".mnemo-core"),
     })
 }
-fn run(mut c: Cli, session: &mut model::Session) -> Result<Value> {
+fn run(mut c: Cli, session: &Compute) -> Result<Value> {
     let root = library_path(c.data_dir.clone())?;
     std::fs::create_dir_all(&root)?;
     let root = root.canonicalize()?;
@@ -246,7 +249,7 @@ fn run(mut c: Cli, session: &mut model::Session) -> Result<Value> {
     let (op, target, peer) = c.cmd.audit();
     let mut save = tx.savepoint()?;
     let result = prepared.and_then(|work| match work {
-        Prepared::Database(import) => execute(&save, &root, &c, import),
+        Prepared::Database(import) => execute(session, &save, &root, &c, import),
         Prepared::Complete(value) => Ok(value),
     });
     if result.is_ok() {
@@ -270,10 +273,7 @@ fn run(mut c: Cli, session: &mut model::Session) -> Result<Value> {
         )
         && value["changed"] != false
         && model::is_present(&root)
-        && session
-            .open(&root)
-            .and_then(|m| retrieval::refresh(&mut db, &c.scope, Some(id), &m))
-            .is_err()
+        && retrieval::refresh(&mut db, &c.scope, Some(id), &root, session).is_err()
     {
         eprintln!("index_pending");
     }
@@ -311,7 +311,7 @@ fn main() {
         }
         return;
     }
-    let result = run(cli, &mut model::Session::default());
+    let result = run(cli, &Compute::default());
     match result {
         Ok(v) => println!("{v}"),
         Err(e) => {
