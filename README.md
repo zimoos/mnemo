@@ -4,7 +4,7 @@ Mnemo 是一个面向用户和 Agent 的本地知识库。通过命令行管理�
 
 ## 使用 CLI
 
-Mnemo 仅支持 macOS。安装 Rust 工具链后即可从源码构建。编译后的 CLI 可独立使用，无需 Python 或外部数据库。
+Mnemo 仅支持 macOS。源码构建需要 Rust、Xcode 命令行工具和 CMake。编译后的 CLI 可独立使用，无需 Python、Ollama 或外部数据库。
 
 ```sh
 cd native-cli
@@ -18,7 +18,9 @@ cargo build --locked --release
 
 ## 存储与检索
 
-Rust 和 clap 提供命令行接口，内嵌 SQLite FTS5 配合 jieba-rs 实现中文全文检索。向量检索已选定 Qwen3-Embedding-0.6B，当前版本尚未接入推理，也不包含模型权重。
+Rust 和 clap 提供命令行接口，内嵌 SQLite FTS5 配合 jieba-rs 实现中文全文检索。CLI 通过内嵌的 llama.cpp 和 Metal 在本机生成 1024 维向量。全文检索不依赖模型，向量索引和语义检索尚未接入。
+
+将 [Qwen3-Embedding-0.6B-Q4_K_M.gguf](https://cdn.zimoos.com/mnemo/models/Qwen3-Embedding-0.6B-Q4_K_M.gguf) 放入所选知识库的 `models/` 目录。`mnemo model status` 会自动识别已放好的文件，无需导入或登记。详见[本地推理](native-cli/README.md#本地推理)。
 
 普通库明文存储，默认目录为 `~/.mnemo-core`。请勿存入密钥、真实证件或其他敏感材料。
 

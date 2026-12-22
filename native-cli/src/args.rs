@@ -64,6 +64,9 @@ pub struct Link {
 }
 #[derive(Subcommand)]
 pub enum Command {
+    /// Inspect local weights or embed ordinary text from stdin.
+    #[command(subcommand)]
+    Model(ModelCommand),
     Create(Fields),
     Update {
         id: i64,
@@ -126,10 +129,18 @@ pub enum Command {
     },
     Events,
 }
+#[derive(Subcommand)]
+pub enum ModelCommand {
+    Status,
+    /// Read one UTF-8 document from stdin, including newlines.
+    Embed,
+}
 impl Command {
     pub fn audit(&self) -> (&'static str, Option<i64>, Option<i64>) {
         use Command::*;
         let (op, id) = match self {
+            Model(ModelCommand::Status) => ("model_status", None),
+            Model(ModelCommand::Embed) => ("model_embed", None),
             Create(_) => ("create", None),
             Update { id, .. } => ("update", Some(*id)),
             Get { id, .. } => ("get", Some(*id)),

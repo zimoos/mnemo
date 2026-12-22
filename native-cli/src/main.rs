@@ -1,6 +1,7 @@
 mod args;
 mod files;
 mod knowledge;
+mod model;
 use anyhow::{Result, bail, ensure};
 use args::{Cli, Command};
 use clap::{Parser, ValueEnum};
@@ -35,7 +36,13 @@ fn one(db: &Connection, sql: &str, p: impl rusqlite::Params) -> Result<Value> {
         .pop()
         .ok_or_else(|| anyhow::anyhow!("not_found"))
 }
-fn prepare(root: &Path, c: &mut Cli) -> Result<Option<files::Import>> {
+enum Prepared {
+    Database(Option<files::Import>),
+    Complete(Value),
+}
+
+// Keep file reads, model verification and inference outside SQLite's writer lock.
+fn prepare(root: &Path, c: &mut Cli) -> Result<Prepared> {
     let s = &c.scope;
     ensure!(c.sensitivity == "ordinary", "sensitive_unsupported");
     ensure!(
@@ -52,16 +59,20 @@ fn prepare(root: &Path, c: &mut Cli) -> Result<Option<files::Import>> {
             f.body = Some(std::io::read_to_string(std::io::stdin().lock())?);
         }
         Command::AddFile { path, reference } => {
-            return files::prepare(root, path, *reference).map(Some);
+            return Ok(Prepared::Database(Some(files::prepare(
+                root, path, *reference,
+            )?)));
         }
+        Command::Model(action) => return model::run(root, action).map(Prepared::Complete),
         _ => (),
     }
-    Ok(None)
+    Ok(Prepared::Database(None))
 }
 fn execute(db: &Connection, root: &Path, c: &Cli, import: Option<files::Import>) -> Result<Value> {
     use Command::*;
     let s = &c.scope;
     match &c.cmd {
+        Model(_) => unreachable!("model operations run before the write transaction"),
         Create(f) => knowledge::save(db, s, None, f),
         Update {
             id,
@@ -168,7 +179,10 @@ fn run(mut c: Cli) -> Result<Value> {
     }
     let (op, target, peer) = c.cmd.audit();
     let mut save = tx.savepoint()?;
-    let result = prepared.and_then(|import| execute(&save, &root, &c, import));
+    let result = prepared.and_then(|work| match work {
+        Prepared::Database(import) => execute(&save, &root, &c, import),
+        Prepared::Complete(value) => Ok(value),
+    });
     if result.is_ok() {
         save.commit()?
     } else {

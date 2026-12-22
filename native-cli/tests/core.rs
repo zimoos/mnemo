@@ -168,3 +168,100 @@ fn no_op_and_history_protection() {
         "resource_not_found"
     );
 }
+
+#[test]
+fn model_detection_tracks_the_selected_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let status = || call(&tmp, &["model", "status"]);
+    let info = status();
+    assert_eq!(info["status"], "missing");
+    assert_eq!(
+        call(&tmp, &["model", "embed"])["error"]["code"],
+        "model_unavailable"
+    );
+    let path = tmp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("数据 目录/models")
+        .join(info["model"].as_str().unwrap());
+    assert_eq!(std::path::Path::new(info["path"].as_str().unwrap()), path);
+    assert!(path.parent().unwrap().is_dir());
+    fs::write(path.with_extension("gguf.part"), b"GGUF").unwrap();
+    assert_eq!(status()["status"], "missing");
+    fs::write(&path, b"GGUF").unwrap();
+    assert_eq!(status()["status"], "invalid");
+    assert_eq!(
+        call(&tmp, &["model", "embed"])["error"]["code"],
+        "model_invalid"
+    );
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(info["expected_bytes"].as_u64().unwrap())
+        .unwrap();
+    assert_eq!(status()["status"], "invalid");
+    let other = tmp.path().join("other");
+    assert_eq!(
+        call(
+            &tmp,
+            &["--data-dir", other.to_str().unwrap(), "model", "status"]
+        )["status"],
+        "missing"
+    );
+    fs::remove_file(path).unwrap();
+    assert_eq!(status()["status"], "missing");
+    assert_eq!(
+        call(&tmp, &["--sensitivity", "sensitive", "model", "embed"])["error"]["code"],
+        "sensitive_unsupported"
+    );
+}
+
+#[test]
+#[ignore = "requires MNEMO_TEST_GGUF pointing to the local Qwen GGUF"]
+fn qwen_embeddings() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let tmp = tempfile::tempdir().unwrap();
+    let info = call(&tmp, &["model", "status"]);
+    let path = std::path::Path::new(info["path"].as_str().unwrap());
+    std::os::unix::fs::symlink(std::env::var_os("MNEMO_TEST_GGUF").unwrap(), path).unwrap();
+    assert_eq!(call(&tmp, &["model", "status"])["status"], "ready");
+    let embed = |input: &str| {
+        let mut child = cli(&tmp)
+            .args(["model", "embed"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success(), "{result}");
+        let v: Vec<f32> = serde_json::from_value(result["embedding"].clone()).unwrap();
+        assert_eq!(v.len(), 1024);
+        assert!((v.iter().map(|x| x * x).sum::<f32>() - 1.0).abs() < 1e-4);
+        v
+    };
+    let query = embed("每个月的订阅费用是多少？");
+    let score = |v: Vec<f32>| query.iter().zip(v).map(|(x, y)| x * y).sum::<f32>();
+    let related = score(embed("会员价格\n每月收费二十九元。"));
+    let other = score(embed("东京今天多云，明天有雨。"));
+    eprintln!("related={related}, unrelated={other}");
+    assert!(related > other);
+    let events = call(&tmp, &["events"]);
+    assert_eq!(
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["op"] == "model_embed")
+            .count(),
+        3
+    );
+    assert!(!events.to_string().contains("订阅费用"));
+}

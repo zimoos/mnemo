@@ -1,6 +1,6 @@
 # Mnemo 原生 CLI
 
-第一阶段从普通数据开始。Rust + clap，内嵌 SQLite FTS5 与 jieba-rs 词典。使用独立的 ~/.mnemo-core 目录，可通过 MNEMO_CORE_DIR 或 --data-dir 指定其他专用目录。没有桌面端、网络、模型或 Python 依赖。旧数据库未接入。
+Rust + clap，内嵌 SQLite FTS5 与 jieba-rs 词典。普通库可离线独立运行。知识库路径按 `--data-dir`、`MNEMO_CORE_DIR`、默认值 `~/.mnemo-core` 的顺序选择。
 
 **只存普通数据。** 普通库以明文存储。--sensitivity 只接受 ordinary，其余值在读取文件和标准输入前拒绝。系统无法识别被当成普通数据提交的证件或密钥。不要把秘密放在参数、路径、作用域或调用者标识中。
 
@@ -30,6 +30,30 @@ mnemo events
 - events 展示此前已提交的业务调用，包含失败和拒绝。一次调用一条，记录时间、范围、调用者编号、操作、目标编号、对端编号及结果码。命令行解析失败、库打不开和事务无法提交时无法写入库内日志。访问返回路径后的操作不在 CLI 观测范围。
 - 在 native-cli 目录运行 cargo test --locked。测试只用临时目录。
 
+
+## 本地推理
+
+首次执行以下命令会在所选知识库下创建 `models/`，并返回模型的目标路径。
+
+```sh
+export MNEMO_CORE_DIR="$HOME/Mnemo-Dev"
+mnemo model status
+```
+
+把 `Qwen3-Embedding-0.6B-Q4_K_M.gguf` 放入该目录，保留文件名。再次查询或直接推理即可，无需重启。切换知识库时只查新目录。CLI 不会自动下载或覆盖已有文件。
+
+```sh
+mnemo model status
+printf '%s' '每月订阅费用是多少？' | mnemo model embed
+```
+
+| 状态 | 含义 |
+|---|---|
+| `missing` | 目标文件不存在。其他文件和下载中的 `.part` 文件会被忽略。 |
+| `invalid` | 目标不是普通文件，或大小、SHA-256 与指定版本不符。 |
+| `ready` | 模型文件完整。实际加载和推理发生在 `model embed`。 |
+
+模型状态直接取自文件，每次模型命令都会重新检查。普通读写和全文检索不扫描权重。推理模块使用内嵌 llama.cpp，优先使用 Metal。每次从标准输入读取一份 UTF-8 文本，取最后一个 token 的向量，按 L2 范数归一化后返回 1024 个数值。超出模型上下文时报 `input_too_long`。每个 CLI 进程独立加载并释放模型，没有常驻服务。推理在 SQLite 写事务外执行，事件表只记录调用信息和结果码。
 
 ## 本机开发与自动清理
 
