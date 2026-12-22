@@ -28,6 +28,8 @@ Rust 和 clap 提供命令行接口，内嵌 SQLite FTS5 配合 jieba-rs 实现�
 
 ## Agent 接入
 
+为同一个 Mac 用户的多个客户端指定同一份 `mnemo` 可执行文件，即可共享 Qwen 推理和中文分词。空闲 60 秒后释放模型与词典。负责计算的客户端退出后，其他客户端会按需接手。详见[多 Agent 运行机制](native-cli/README.md#多个-agent-同时使用)。
+
 `mnemo mcp --offline` 以标准输入输出提供 [MCP 工具](native-cli/README.md#agent-接入)，可挂接多个客户端。每个进程固定知识库、作用域和调用者。去掉 `--offline` 后，首次缺少模型时会在后台下载约 639 MB 的权重。普通 CLI 命令仅在显式执行 `model download` 时联网下载。
 
 ## Bench · 向量模型选型

@@ -2,32 +2,31 @@ use crate::{args::Fields, one, rows};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-use std::sync::LazyLock;
-static WORDS: LazyLock<jieba_rs::Jieba> = LazyLock::new(jieba_rs::Jieba::new);
-fn split(t: &str) -> Vec<&str> {
-    WORDS
-        .cut_for_search(t, false)
-        .into_iter()
-        .filter(|w| w.chars().any(char::is_alphanumeric))
-        .collect()
-}
-pub fn index(db: &Connection, id: i64) -> Result<()> {
+pub fn index(compute: &crate::Compute, db: &Connection, id: i64) -> Result<()> {
     let v = one(
         db,
         "SELECT title,summary,body,tags, coalesce((SELECT group_concat(name,' ') FROM attachment a JOIN resource r ON r.id=a.resource WHERE a.id=c.id AND a.version=c.version),'') AS files FROM current_item c WHERE id=?",
         [id],
     )?;
     db.execute("DELETE FROM search_index WHERE rowid=?", [id])?;
-    let [title, summary, body, tags, files] = ["title", "summary", "body", "tags", "files"]
-        .map(|k| split(v[k].as_str().unwrap()).join(" "));
+    let fields =
+        ["title", "summary", "body", "tags", "files"].map(|k| v[k].as_str().unwrap().to_owned());
+    let words = compute.split(fields.into())?;
+    let [title, summary, body, tags, files] = std::array::from_fn(|i| words[i].join(" "));
     db.execute(
         "INSERT INTO search_index(rowid,title,summary,body,tags,files) VALUES(?,?,?,?,?,?)",
         params![id, title, summary, body, tags, files],
     )?;
     Ok(())
 }
-pub fn keyword_ids(db: &Connection, s: &str, q: &str) -> Result<Vec<i64>> {
-    let query = split(q)
+pub fn keyword_ids(
+    compute: &crate::Compute,
+    db: &Connection,
+    s: &str,
+    q: &str,
+) -> Result<Vec<i64>> {
+    let tokens = compute.split(vec![q.into()])?;
+    let query = tokens[0]
         .iter()
         .map(|w| format!("\"{}\"", w.replace('"', "\"\"")))
         .collect::<Vec<_>>()
@@ -58,7 +57,13 @@ pub fn get(db: &Connection, s: &str, id: i64, version: Option<i64>) -> Result<Va
     )?;
     Ok(v)
 }
-pub fn save(db: &Connection, s: &str, prior: Option<(i64, i64)>, f: &Fields) -> Result<Value> {
+pub fn save(
+    compute: &crate::Compute,
+    db: &Connection,
+    s: &str,
+    prior: Option<(i64, i64)>,
+    f: &Fields,
+) -> Result<Value> {
     let (id, version, old) = if let Some((id, v)) = prior {
         check(db, s, id, v)?;
         (id, v + 1, get(db, s, id, None)?)
@@ -125,6 +130,6 @@ pub fn save(db: &Connection, s: &str, prior: Option<(i64, i64)>, f: &Fields) -> 
             db.execute("INSERT OR IGNORE INTO edge SELECT ?1,id,'wikilink','body' FROM current_item WHERE scope=?2 AND id!=?1 AND state='active' AND title=?3",params![id,s,key])?;
         }
     }
-    index(db, id)?;
+    index(compute, db, id)?;
     Ok(json!({"id":id,"version":version}))
 }

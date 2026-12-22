@@ -3,8 +3,19 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
 };
+
+// A fallible pipe operation must never strand a child before wait().
+struct Helper(Child);
+impl Drop for Helper {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
 
 pub fn run(db: &rusqlite::Connection, scope: &str, action: &VaultCommand) -> Result<Value> {
     // Only the signed macOS helper interacts with files and Keychain.
@@ -19,24 +30,34 @@ pub fn run(db: &rusqlite::Connection, scope: &str, action: &VaultCommand) -> Res
     hash.update(scope.as_bytes());
     let mut request = serde_json::to_value(action)?;
     request["space"] = json!(hash.finalize().to_hex().as_str());
-    let mut child = Command::new(helper)
-        .arg("--vault")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+    let mut child = Helper(
+        Command::new(helper)
+            .arg("--vault")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
     child
+        .0
         .stdin
         .take()
         .context("vault_unavailable")?
         .write_all(&serde_json::to_vec(&request)?)?;
     let mut line = String::new();
-    BufReader::new(child.stdout.take().context("vault_unavailable")?).read_line(&mut line)?;
-    // A grant's helper stays alive only until expiry or revocation.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    BufReader::new(child.0.stdout.take().context("vault_unavailable")?).read_line(&mut line)?;
     let reply: Value = serde_json::from_str(&line).context("vault_unavailable")?;
+    // Only the helper responsible for a live grant outlives the reply.
+    if matches!(action, VaultCommand::Request { .. }) && reply["status"] == "ready" {
+        std::thread::Builder::new()
+            .name("mnemo-grant".into())
+            .spawn(move || {
+                let mut helper = child;
+                let _ = helper.0.wait();
+            })?;
+    } else {
+        child.0.wait()?;
+    }
     if let Some(error) = reply["error"].as_str() {
         match error {
             "cancelled" => bail!("cancelled"),

@@ -58,8 +58,8 @@ struct Server {
     root: Option<PathBuf>,
     scope: String,
     actor: String,
-    // llama.cpp has one backend per process. Serialize inference ownership.
-    session: Arc<std::sync::Mutex<crate::model::Session>>,
+    session: Arc<crate::Compute>,
+    slots: Arc<tokio::sync::Semaphore>,
 }
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Server {
@@ -82,9 +82,15 @@ impl Server {
     async fn dispatch(&self, cmd: Command) -> Result<String, String> {
         let c = self.cli(cmd);
         let session = self.session.clone();
+        let slot = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "session_closed")?;
         tokio::task::spawn_blocking(move || {
-            let mut session = session.lock().map_err(|_| "session_closed")?;
-            crate::run(c, &mut session)
+            let _permit = slot;
+            crate::run(c, &session)
                 .map(|v| v.to_string())
                 .map_err(|e| crate::error_code(&e).to_owned())
         })
@@ -224,34 +230,38 @@ pub fn serve(c: Cli, offline: bool) -> anyhow::Result<()> {
         scope: c.scope,
         tool_router: Server::tool_router(),
         session: Default::default(),
+        slots: Arc::new(tokio::sync::Semaphore::new(2)),
     };
+    let parent = rustix::process::getppid();
     if !offline && !crate::model::is_present(&crate::library_path(server.root.clone())?) {
-        // A separate CLI process owns the resumable download, never MCP stdio.
-        let mut cmd = std::process::Command::new(std::env::current_exe()?);
-        if let Some(root) = &server.root {
-            cmd.arg("--data-dir").arg(root);
-        }
-        use std::process::Stdio;
-        let mut child = cmd
-            .arg(format!("--scope={}", server.scope))
-            .arg(format!("--actor={}", server.actor))
-            .args(["model", "download"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .spawn()?;
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
+        let download = server.cli(Command::Model(crate::args::ModelCommand::Download));
+        std::thread::Builder::new()
+            .name("mnemo-download".into())
+            .spawn(move || {
+                let _ = crate::run(download, &crate::Compute::default());
+            })?;
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?
-        .block_on(async {
-            server
-                .serve(rmcp::transport::stdio())
-                .await?
-                .waiting()
-                .await?;
-            Ok(())
-        })
+        .build()?;
+    let result = runtime.block_on(async {
+        let connection = async {
+            let service = server.serve(rmcp::transport::stdio()).await?;
+            service.waiting().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        // A launcher can accidentally leave a second copy of the input
+        // pipe open. Stop on reparenting even if EOF never arrives.
+        tokio::select! {
+            result=connection => result,
+            _=async {
+                while rustix::process::getppid() == parent {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                }
+            } => Ok(()),
+        }
+    });
+    // macOS Tokio stdin reads may remain blocked after cancellation.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    result
 }

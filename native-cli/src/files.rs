@@ -96,7 +96,13 @@ pub fn get(db: &Connection, root: &Path, s: &str, id: i64) -> Result<Value> {
     v["path"] = json!(text(&p)?);
     Ok(v)
 }
-pub fn rename(db: &Connection, s: &str, id: i64, name: &str) -> Result<Value> {
+pub fn rename(
+    compute: &crate::Compute,
+    db: &Connection,
+    s: &str,
+    id: i64,
+    name: &str,
+) -> Result<Value> {
     ensure!(!name.trim().is_empty(), "invalid_name");
     ensure!(
         db.execute(
@@ -111,7 +117,7 @@ pub fn rename(db: &Connection, s: &str, id: i64, name: &str) -> Result<Value> {
         [id],
     )?;
     for row in affected.as_array().unwrap() {
-        crate::knowledge::index(db, row["id"].as_i64().unwrap())?;
+        crate::knowledge::index(compute, db, row["id"].as_i64().unwrap())?;
     }
     Ok(json!({"id":id,"name":name}))
 }
