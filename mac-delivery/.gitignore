@@ -1,0 +1,3 @@
+*.xcodeproj/
+Host.plist
+Provider.plist

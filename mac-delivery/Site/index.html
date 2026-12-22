@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mnemo · 备案资料上传</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6fb;color:#192342;font:15px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}main{max-width:760px;margin:6vh auto;padding:24px}header,.row,.top{display:flex;align-items:center;justify-content:space-between;gap:12px}header{margin-bottom:48px}strong{font-size:21px;letter-spacing:-.7px}b{font-size:16px}i{font-style:normal;background:#514bd4;color:white;padding:7px 10px;border-radius:11px;margin-right:10px}small{color:#626d88;font-size:13px}h1{font-size:34px;margin:0 0 6px;letter-spacing:-1px}p{margin:0 0 20px;color:#59637a}section{border:1px solid #dfe3ef;background:white;border-radius:20px;padding:26px;margin:22px 0;box-shadow:0 8px 26px #303e7608}button,.pick{cursor:pointer;background:#514bd4;color:white;border:0;border-radius:11px;padding:13px 20px;font:inherit;font-weight:600;display:inline-block}button:hover,.pick:hover{filter:brightness(.93)}button:disabled{opacity:.55;cursor:default}.option{background:#fff;color:#313b52;border:1px solid #d9deeb;flex:1;padding:20px 10px}.option[aria-pressed=true]{background:#f2f1ff;border-color:#514bd4;color:#4940c2}.option svg{display:block;margin:0 auto 12px;width:62px;height:48px}.top{margin-bottom:17px}hr{border:none;border-top:1px solid #e8ebf3;margin:24px 0}.link{background:none;color:#514bd4;padding:8px 4px}#msg{margin:10px 0 16px;min-height:26px}#pill{background:#e8ebf5;border-radius:20px;padding:4px 12px}#setup{background:#fff8e9;border-color:#efdcae}#setup p{margin:8px 0 12px}#warning{color:#af371f;margin-top:8px}#result{color:#12734e}footer{text-align:center}button:focus-visible,.pick:focus-within{outline:3px solid #b2b7ff}input{position:absolute;width:1px;opacity:0}[hidden]{display:none!important}@media(max-width:520px){main{margin:0 auto;padding:18px}header{margin-bottom:28px}section{padding:18px}h1{font-size:28px}.row{flex-wrap:wrap}}
+</style>
+<main>
+<header><strong><i>m</i>Mnemo</strong><small id="pill">正在连接 Mac</small></header>
+<h1>备案资料上传</h1>
+<p>只使用合成样本，请勿选择真实证件。文件只发往这台 Mac，核对后不保存。</p>
+<section id="setup" hidden>
+<b>先在 Mac 上启用 Mnemo</b>
+<p>在「系统设置 → 通用 → 登录项与扩展」中找到「文件提供程序」，开启 MnemoDelivery（或 Mnemo），再回来检测。</p>
+<div class="row"><button id="settings">打开系统设置</button><button class="link" id="check">重新检测</button></div>
+</section>
+<section>
+<div class="top"><b>本次申请的材料</b><small>每次一份</small></div>
+<div class="row">
+<button class="option" data-kind="identity" aria-pressed="true"><svg viewBox="0 0 68 48" fill="none" stroke="currentColor" stroke-width="2.4"><rect x="3" y="5" width="62" height="38" rx="6"/><circle cx="20" cy="19" r="5"/><path d="M11 33c1-10 17-10 18 0M36 17h19M36 24h19M36 31h12"/></svg>身份证正面</button>
+<button class="option" data-kind="company" aria-pressed="false"><svg viewBox="0 0 68 48" fill="none" stroke="currentColor" stroke-width="2.4"><rect x="13" y="2" width="42" height="44" rx="4"/><path d="M25 12h18M21 21h26M21 27h17M21 34h10"/><circle cx="43" cy="35" r="6"/></svg>营业执照</button>
+</div>
+<hr>
+<div aria-live="polite"><b id="stage">申请文件</b><p id="msg">用 Touch ID 确认后，在文件选择窗口中打开 Mnemo。</p><div id="result"></div></div>
+<div class="row">
+<button id="ask" disabled>申请身份证正面</button>
+<label class="pick" id="pick" hidden>选择文件并上传<input id="file" type="file" accept=".png"></label>
+<button id="cancel" class="link" hidden>取消授权</button>
+</div>
+<div id="warning" role="alert"></div>
+</section>
+<footer><small>本机体验 · 授权在收件后结束，未上传时 3 分钟后失效</small></footer>
+</main>
+<script>
+const $=id=>document.getElementById(id)
+const labels={identity:'身份证正面',company:'营业执照'}
+let kind='identity',busy=false,previous=''
+async function api(path,body){
+ const res=await fetch('/'+path,path==='state'?{}:{method:'POST',headers:{'X-Mnemo':'upload'},body})
+ if(!res.ok)throw Error(res.status===422?'文件与本次申请不符，请重新选择。':'未能完成操作，请重新申请。')
+ return res.json()
+}
+function render(s){
+ const active=['waiting','ready','closing'].includes(s.state)
+ if(s.enabled===false && previous!=='disabled') $('warning').textContent=''
+ if(active)kind=Object.keys(labels).find(key=>labels[key]===s.name)??kind
+ previous=s.state
+ $('setup').hidden=s.enabled!==false
+ $('pill').textContent=s.enabled===true?'已连接本机':s.enabled===false?'等待启用':'正在检测'
+ $('ask').disabled=!s.enabled||busy
+ $('ask').hidden=active
+ $('ask').textContent='申请'+labels[kind]
+ $('pick').hidden=s.state!=='ready'
+ $('cancel').hidden=!['ready','waiting'].includes(s.state)
+ document.querySelectorAll('.option').forEach(el=>{
+  el.disabled=active
+  el.setAttribute('aria-pressed',active?labels[el.dataset.kind]===s.name:el.dataset.kind===kind)
+ })
+ const messages={
+ waiting:['等待指纹确认','请在 Mac 上使用 Touch ID 确认此次申请。'],
+ ready:['选择「'+s.name+'.png」','点下方按钮，在左侧「位置」打开 Mnemo，选中唯一的文件，点「打开」。若未看到位置，按 ⇧⌘G 输入 ~/Library/CloudStorage/MnemoDelivery-Mnemo'],
+ closing:['正在结束授权',s.count?'文件已收到，正在清空 Mnemo 目录。':'正在撤销此次申请。'],
+ received:['已收到 · '+s.name,'文件与本次授权一致，已结束授权。可以切换材料再次体验。'],
+ error:['未能完成操作','请检查 MnemoDelivery 是否可用，然后重新申请。'],
+ cancelled:['已取消','没有上传文件。'],
+ unavailable:['Touch ID 暂不可用','请在系统设置中检查指纹是否可用。']
+ }
+ const [title,msg]=messages[s.state]||['申请文件','用 Touch ID 确认后，在文件选择窗口中打开 Mnemo。']
+ $('stage').textContent=title
+ $('msg').textContent=msg
+ $('result').textContent=s.state==='received'?Math.ceil(s.count/1024)+' KB · 已核对文件内容':''
+}
+async function run(path,body){
+ if(busy)return
+ busy=true;$('warning').textContent=''
+ try{const state=await api(path,body);busy=false;render(state)}
+ catch(e){busy=false;$('warning').textContent=e.message}
+}
+document.querySelectorAll('.option').forEach(b=>b.onclick=()=>{kind=b.dataset.kind;run('state')})
+$('ask').onclick=()=>run('request/'+kind)
+$('cancel').onclick=()=>run('cancel')
+$('settings').onclick=()=>run('settings')
+$('check').onclick=()=>run('check')
+window.addEventListener('focus',()=>{if(!$('setup').hidden)run('check')})
+$('file').onchange=e=>{
+ const f=e.target.files[0];e.target.value=''
+ if(!f)return
+ if(f.name!==labels[kind]+'.png'){$('warning').textContent='请选择 Mnemo 中的本次样本。';return}
+ run('upload',f)
+}
+async function poll(){if(!busy)try{const s=await api('state');if(!busy)render(s)}catch{$('pill').textContent='本机服务未连接'}}
+poll();setInterval(poll,1200)
+</script>
+</html>

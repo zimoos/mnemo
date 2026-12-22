@@ -1,0 +1,16 @@
+target/
+dist/
+.DS_Store
+.env*
+*.gguf
+*.db*
+*.sqlite*
+.mnemo*/
+*.p12
+*.pem
+*.key
+*.mobileprovision
+DerivedData/
+.delivery-build/
+*.xcodeproj/
+node_modules/

@@ -1,0 +1,46 @@
+CREATE TABLE IF NOT EXISTS item(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ scope TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active','archived')),
+ created INTEGER NOT NULL DEFAULT(unixepoch())
+);
+CREATE TABLE IF NOT EXISTS revision(
+ id INTEGER NOT NULL REFERENCES item ON DELETE CASCADE,
+ version INTEGER NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL, body TEXT NOT NULL,
+ tags TEXT NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL,
+ created INTEGER NOT NULL DEFAULT(unixepoch()), PRIMARY KEY(id,version)
+);
+CREATE VIEW IF NOT EXISTS current_item AS
+ SELECT i.scope,i.state,r.* FROM item i JOIN revision r USING(id)
+ WHERE r.version=(SELECT max(version) FROM revision WHERE id=i.id);
+CREATE TABLE IF NOT EXISTS resource(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, name TEXT NOT NULL,
+ digest TEXT, path TEXT, size INTEGER NOT NULL,
+ CHECK ((digest IS NULL) != (path IS NULL))
+);
+CREATE INDEX IF NOT EXISTS by_digest ON resource(digest);
+CREATE TABLE IF NOT EXISTS pending_delete(digest TEXT PRIMARY KEY);
+CREATE TRIGGER IF NOT EXISTS collect_blob AFTER DELETE ON resource
+WHEN OLD.digest IS NOT NULL AND NOT EXISTS(SELECT 1 FROM resource WHERE digest=OLD.digest)
+BEGIN
+ INSERT OR IGNORE INTO pending_delete VALUES(OLD.digest);
+END;
+CREATE TABLE IF NOT EXISTS attachment(
+ id INTEGER NOT NULL, version INTEGER NOT NULL, resource INTEGER NOT NULL REFERENCES resource,
+ PRIMARY KEY(id,version,resource),
+ FOREIGN KEY(id,version) REFERENCES revision ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS attached ON attachment(resource);
+CREATE TABLE IF NOT EXISTS edge(
+ a INTEGER NOT NULL REFERENCES item ON DELETE CASCADE,
+ b INTEGER NOT NULL REFERENCES item ON DELETE CASCADE,
+ kind TEXT NOT NULL, origin TEXT NOT NULL, CHECK(a!=b),PRIMARY KEY(a,b,kind,origin)
+);
+CREATE INDEX IF NOT EXISTS incoming ON edge(b);
+CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(title,summary,body,tags,files, content='',contentless_delete=1);
+CREATE TABLE IF NOT EXISTS actor(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS event(
+ id INTEGER PRIMARY KEY, ts INTEGER NOT NULL DEFAULT(unixepoch()),
+ scope TEXT NOT NULL, actor INTEGER NOT NULL REFERENCES actor, op TEXT NOT NULL, target INTEGER, peer INTEGER,
+ outcome TEXT NOT NULL
+);
+PRAGMA user_version=1;

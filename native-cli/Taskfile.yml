@@ -1,0 +1,40 @@
+version: '3'
+
+tasks:
+  default:
+    cmds: [{task: verify}]
+  check:
+    desc: Check formatting and lint in an isolated Cargo directory
+    cmds: [{task: cargo-run, vars: {MODE: check}}]
+  test:
+    desc: Run CLI integration tests and clean intermediate files
+    cmds: [{task: cargo-run, vars: {MODE: test}}]
+  build:
+    desc: Build the release executable into dist and clean intermediate files
+    cmds: [{task: cargo-run, vars: {MODE: build}}]
+  verify:
+    desc: Run checks, tests and a release build using one temporary directory
+    cmds: [{task: cargo-run, vars: {MODE: verify}}]
+
+  cargo-run:
+    internal: true
+    vars:
+      SANDBOX:
+        sh: mktemp -d ./.mnemo-build.XXXXXXXXXX
+      # Clippy launches Cargo again. Pass both paths through the environment.
+      CARGO_CMD: 'CARGO_BUILD_BUILD_DIR={{.SANDBOX}} CARGO_TARGET_DIR={{.SANDBOX}} cargo'
+      BIN: 'mnemo{{exeExt}}'
+    preconditions:
+      - sh: 'test "{{regexMatch "^\\./\\.mnemo-build\\.[a-zA-Z0-9]{10}$" .SANDBOX}}" = true'
+    cmds:
+      - defer: '{{.CARGO_CMD}} clean --target-dir {{.SANDBOX}}'
+      - cmd: '{{.CARGO_CMD}} fmt --check'
+        if: '{{or (eq .MODE "check") (eq .MODE "verify")}}'
+      - cmd: '{{.CARGO_CMD}} clippy --locked --all-targets -- -D warnings'
+        if: '{{or (eq .MODE "check") (eq .MODE "verify")}}'
+      - cmd: '{{.CARGO_CMD}} test --locked'
+        if: '{{or (eq .MODE "test") (eq .MODE "verify")}}'
+      - cmd: '{{.CARGO_CMD}} build --locked --release'
+        if: '{{or (eq .MODE "build") (eq .MODE "verify")}}'
+      - cmd: mkdir -p dist && mv '{{.SANDBOX}}/release/{{.BIN}}' 'dist/{{.BIN}}'
+        if: '{{or (eq .MODE "build") (eq .MODE "verify")}}'
