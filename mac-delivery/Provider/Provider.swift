@@ -9,9 +9,9 @@ final class Entry: NSObject, NSFileProviderItem {
     }
     var parentItemIdentifier: NSFileProviderItemIdentifier { .rootContainer }
     var filename: String { grant?.name ?? "Mnemo" }
-    var contentType: UTType { grant == nil ? .folder : .png }
+    var contentType: UTType { grant.map { UTType(filenameExtension: ($0.name as NSString).pathExtension) ?? .data } ?? .folder }
     var capabilities: NSFileProviderItemCapabilities { [.allowsReading] }
-    var documentSize: NSNumber? { grant.map { NSNumber(value: $0.bytes.count) } }
+    var documentSize: NSNumber? { grant.map { NSNumber(value: $0.size) } }
     var itemVersion: NSFileProviderItemVersion {
         let v = Data((grant?.token ?? "root").utf8)
         return .init(contentVersion: v, metadataVersion: v)
@@ -59,7 +59,8 @@ final class Provider: NSObject, NSFileProviderReplicatedExtension {
         do {
             guard let g = Grant.read(), g.token == id.rawValue, let manager else { throw NSFileProviderError(.noSuchItem) }
             let url = try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
-            try g.bytes.write(to: url)
+            try FileManager.default.copyItem(at: Grant.staged(g.token), to: url)
+            guard Grant.read()?.token == g.token else { try? FileManager.default.removeItem(at: url); throw NSFileProviderError(.noSuchItem) }
             completionHandler(url,Entry(g),nil)
         } catch { completionHandler(nil,nil,error) }
         return Progress()

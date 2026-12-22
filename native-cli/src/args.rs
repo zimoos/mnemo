@@ -4,7 +4,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Local knowledge CLI for ordinary data only. Do not enter credentials or private documents."
+    about = "Local knowledge and macOS vault. Keep secrets out of command arguments."
 )]
 pub struct Cli {
     #[arg(long, env = "MNEMO_CORE_DIR", global = true)]
@@ -23,6 +23,9 @@ pub struct Cli {
 
 #[derive(Args, Default)]
 pub struct Fields {
+    /// MCP owns stdin and supplies the body literally, including a single dash.
+    #[arg(skip)]
+    pub literal_body: bool,
     #[arg(long)]
     pub title: Option<String>,
     #[arg(long)]
@@ -43,7 +46,8 @@ pub struct Fields {
     pub clear_files: bool,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, ValueEnum, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
 #[value(rename_all = "snake_case")]
 pub enum Relation {
     Related,
@@ -64,6 +68,22 @@ pub struct Link {
 }
 #[derive(Subcommand)]
 pub enum Command {
+    /// List possible duplicates, recorded conflicts and negative feedback.
+    Review,
+    #[command(subcommand)]
+    Vault(VaultCommand),
+    /// Serve an MCP client on stdin/stdout.
+    Mcp {
+        #[arg(long)]
+        offline: bool,
+    },
+    Feedback {
+        id: i64,
+        #[arg(long)]
+        expected_version: i64,
+        #[arg(value_parser=["helpful","misleading","outdated"])]
+        rating: String,
+    },
     /// Inspect local weights or embed ordinary text from stdin.
     #[command(subcommand)]
     Model(ModelCommand),
@@ -89,7 +109,7 @@ pub enum Command {
     },
     Search {
         query: String,
-        #[arg(long,default_value="fts",value_parser=["fts","hybrid","vector"])]
+        #[arg(long,default_value="hybrid",value_parser=["fts","hybrid","vector"])]
         mode: String,
     },
     Archive {
@@ -131,6 +151,8 @@ pub enum Command {
 }
 #[derive(Subcommand)]
 pub enum ModelCommand {
+    Download,
+    Index,
     Status,
     /// Read one UTF-8 document from stdin, including newlines.
     Embed,
@@ -139,6 +161,12 @@ impl Command {
     pub fn audit(&self) -> (&'static str, Option<i64>, Option<i64>) {
         use Command::*;
         let (op, id) = match self {
+            Review => ("review", None),
+            Vault(v) => (v.operation(), None),
+            Mcp { .. } => ("mcp", None),
+            Feedback { id, .. } => ("feedback", Some(*id)),
+            Model(ModelCommand::Download) => ("model_download", None),
+            Model(ModelCommand::Index) => ("model_index", None),
             Model(ModelCommand::Status) => ("model_status", None),
             Model(ModelCommand::Embed) => ("model_embed", None),
             Create(_) => ("create", None),
@@ -170,5 +198,49 @@ impl Command {
             Events => ("events", None),
         };
         (op, id, None)
+    }
+}
+
+#[derive(Subcommand, serde::Serialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum VaultCommand {
+    Init,
+    List,
+    Add {
+        #[arg(long)]
+        alias: String,
+    },
+    Rename {
+        id: String,
+        #[arg(long)]
+        alias: String,
+    },
+    Replace {
+        id: String,
+    },
+    Remove {
+        id: String,
+    },
+    Request {
+        id: String,
+        #[arg(long)]
+        purpose: String,
+    },
+    Status,
+    Revoke,
+}
+impl VaultCommand {
+    fn operation(&self) -> &'static str {
+        match self {
+            Self::Init => "vault_init",
+            Self::List => "vault_list",
+            Self::Add { .. } => "vault_add",
+            Self::Rename { .. } => "vault_rename",
+            Self::Replace { .. } => "vault_replace",
+            Self::Remove { .. } => "vault_remove",
+            Self::Request { .. } => "vault_request",
+            Self::Status => "vault_status",
+            Self::Revoke => "vault_revoke",
+        }
     }
 }

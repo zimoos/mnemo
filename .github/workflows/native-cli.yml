@@ -1,7 +1,7 @@
 name: Native CLI
 on:
   pull_request:
-    paths: ['native-cli/**', '.github/workflows/native-cli.yml']
+    paths: ['native-cli/**', 'mac-delivery/**', '.github/workflows/native-cli.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,6 +14,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - name: Check native delivery and encrypted archive
+        working-directory: mac-delivery
+        run: |
+          swiftc -typecheck App/*.swift Share.swift
+          swiftc -typecheck Provider/*.swift Share.swift
+          swiftc App/Archive.swift Tests/main.swift -o "$RUNNER_TEMP/archive-check"
+          "$RUNNER_TEMP/archive-check"
+      - run: cargo clippy --release --locked --all-targets -- -D warnings
+      - run: cargo test --release --locked
       - run: cargo build --locked --release

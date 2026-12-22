@@ -1,7 +1,10 @@
 mod args;
 mod files;
 mod knowledge;
+mod mcp;
 mod model;
+mod retrieval;
+mod vault;
 use anyhow::{Result, bail, ensure};
 use args::{Cli, Command};
 use clap::{Parser, ValueEnum};
@@ -42,7 +45,12 @@ enum Prepared {
 }
 
 // Keep file reads, model verification and inference outside SQLite's writer lock.
-fn prepare(root: &Path, c: &mut Cli) -> Result<Prepared> {
+fn prepare(
+    session: &mut model::Session,
+    db: &mut Connection,
+    root: &Path,
+    c: &mut Cli,
+) -> Result<Prepared> {
     let s = &c.scope;
     ensure!(c.sensitivity == "ordinary", "sensitive_unsupported");
     ensure!(
@@ -54,7 +62,7 @@ fn prepare(root: &Path, c: &mut Cli) -> Result<Prepared> {
     );
     match &mut c.cmd {
         Command::Create(f) | Command::Update { fields: f, .. }
-            if f.body.as_deref() == Some("-") =>
+            if !f.literal_body && f.body.as_deref() == Some("-") =>
         {
             f.body = Some(std::io::read_to_string(std::io::stdin().lock())?);
         }
@@ -63,6 +71,17 @@ fn prepare(root: &Path, c: &mut Cli) -> Result<Prepared> {
                 root, path, *reference,
             )?)));
         }
+        Command::Search { query, mode } => {
+            return retrieval::search(session, db, root, s, query, mode).map(Prepared::Complete);
+        }
+        Command::Model(args::ModelCommand::Index) => {
+            return retrieval::refresh(db, s, None, session.open(root)?.as_ref())
+                .map(Prepared::Complete);
+        }
+        Command::Model(args::ModelCommand::Download) => {
+            return model::download(root).map(Prepared::Complete);
+        }
+        Command::Vault(action) => return vault::run(db, s, action).map(Prepared::Complete),
         Command::Model(action) => return model::run(root, action).map(Prepared::Complete),
         _ => (),
     }
@@ -72,7 +91,9 @@ fn execute(db: &Connection, root: &Path, c: &Cli, import: Option<files::Import>)
     use Command::*;
     let s = &c.scope;
     match &c.cmd {
-        Model(_) => unreachable!("model operations run before the write transaction"),
+        Model(_) | Vault(_) | Search { .. } | Mcp { .. } => {
+            unreachable!("handled before the write transaction")
+        }
         Create(f) => knowledge::save(db, s, None, f),
         Update {
             id,
@@ -90,7 +111,34 @@ fn execute(db: &Connection, root: &Path, c: &Cli, import: Option<files::Import>)
             "SELECT id,title,summary,version,state FROM current_item WHERE scope=? AND (? OR state='active') ORDER BY id DESC",
             params![s, archived],
         ),
-        Search { query, mode } => knowledge::search(db, s, query, mode),
+        Review => rows(
+            db,
+            "SELECT a,b,e.kind AS reason FROM edge e
+            JOIN item x ON e.a=x.id JOIN item y ON e.b=y.id
+            WHERE x.scope=?1 AND y.scope=?1 AND x.state='active' AND y.state='active'
+            AND e.kind IN ('contradicts','duplicate_candidate')
+            UNION SELECT c.id,NULL,f.rating FROM current_item c JOIN feedback f USING(id,version)
+            WHERE c.scope=?1 AND c.state='active' AND f.rating!='helpful' ORDER BY 1,2,3",
+            [s],
+        ),
+        Feedback {
+            id,
+            expected_version,
+            rating,
+        } => {
+            ensure!(
+                matches!(rating.as_str(), "helpful" | "misleading" | "outdated"),
+                "invalid_rating"
+            );
+            knowledge::check(db, s, *id, *expected_version)?;
+            db.execute("INSERT OR IGNORE INTO actor(name) VALUES(?)", [&c.actor])?;
+            db.execute(
+                "INSERT INTO feedback SELECT ?1,?2,id,?3 FROM actor WHERE name=?4
+                ON CONFLICT(id,version,actor) DO UPDATE SET rating=excluded.rating",
+                params![id, expected_version, rating, c.actor],
+            )?;
+            Ok(json!({"id":id,"rating":rating}))
+        }
         Archive { id } | Unarchive { id } => {
             let state = if matches!(c.cmd, Archive { .. }) {
                 "archived"
@@ -140,6 +188,12 @@ fn execute(db: &Connection, root: &Path, c: &Cli, import: Option<files::Import>)
                 (l.from, l.to)
             };
             let sql = if matches!(c.cmd, Link(_)) {
+                if matches!(k, "related" | "contradicts") {
+                    db.execute(
+                        "DELETE FROM edge WHERE a=? AND b=? AND origin='semantic'",
+                        params![a, b],
+                    )?;
+                }
                 "INSERT OR IGNORE INTO edge VALUES(?,?,?,'manual')"
             } else {
                 "DELETE FROM edge WHERE a=? AND b=? AND kind=? AND origin='manual'"
@@ -158,25 +212,37 @@ fn execute(db: &Connection, root: &Path, c: &Cli, import: Option<files::Import>)
         ),
     }
 }
-fn run(mut c: Cli) -> Result<Value> {
-    let root = match c.data_dir.clone() {
+fn library_path(dir: Option<std::path::PathBuf>) -> Result<std::path::PathBuf> {
+    Ok(match dir {
         Some(dir) => dir,
         None => std::env::home_dir()
             .ok_or_else(|| anyhow::anyhow!("no_home"))?
             .join(".mnemo-core"),
-    };
+    })
+}
+fn run(mut c: Cli, session: &mut model::Session) -> Result<Value> {
+    let root = library_path(c.data_dir.clone())?;
     std::fs::create_dir_all(&root)?;
     let root = root.canonicalize()?;
     let mut db = Connection::open(root.join("ordinary.sqlite3"))?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
     db.pragma_update(None, "foreign_keys", true)?;
-    let prepared = prepare(&root, &mut c);
-    let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    match tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? {
-        0 => tx.execute_batch(include_str!("schema.sql"))?,
-        1 => (),
-        _ => bail!("unsupported_schema"),
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? != 2 {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
+        if version == 0 {
+            tx.execute_batch(include_str!("schema.sql"))?;
+        }
+        if version < 2 {
+            tx.execute_batch(include_str!("migration2.sql"))?;
+        }
+        if version > 2 {
+            bail!("unsupported_schema");
+        }
+        tx.commit()?;
     }
+    let prepared = prepare(session, &mut db, &root, &mut c);
+    let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (op, target, peer) = c.cmd.audit();
     let mut save = tx.savepoint()?;
     let result = prepared.and_then(|work| match work {
@@ -197,6 +263,20 @@ fn run(mut c: Cli) -> Result<Value> {
     tx.execute("INSERT OR IGNORE INTO actor(name) VALUES(?)", [&c.actor])?;
     tx.execute("INSERT INTO event(scope,actor,op,target,peer,outcome) SELECT ?,id,?,?,?,? FROM actor WHERE name=?",params![c.scope,op,target,peer,outcome,c.actor])?;
     tx.commit()?;
+    if let (Ok(value), Some(id)) = (&result, target)
+        && matches!(
+            c.cmd,
+            Command::Create(_) | Command::Update { .. } | Command::Unarchive { .. }
+        )
+        && value["changed"] != false
+        && model::is_present(&root)
+        && session
+            .open(&root)
+            .and_then(|m| retrieval::refresh(&mut db, &c.scope, Some(id), &m))
+            .is_err()
+    {
+        eprintln!("index_pending");
+    }
     if result.is_ok()
         && matches!(c.cmd, Command::RemoveFile { .. } | Command::AddFile { .. })
         && files::cleanup(&mut db, &root).is_err()
@@ -223,7 +303,16 @@ fn error_code(e: &anyhow::Error) -> &'static str {
     "invalid_input"
 }
 fn main() {
-    match run(Cli::parse()) {
+    let cli = Cli::parse();
+    if let Command::Mcp { offline } = cli.cmd {
+        if mcp::serve(cli, offline).is_err() {
+            eprintln!("mcp_failed");
+            std::process::exit(1)
+        }
+        return;
+    }
+    let result = run(cli, &mut model::Session::default());
+    match result {
         Ok(v) => println!("{v}"),
         Err(e) => {
             println!("{}", json!({"error":{"code":error_code(&e)}}));

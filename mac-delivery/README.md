@@ -1,24 +1,28 @@
-# Mnemo · macOS 单文件交付体验
+# Mnemo · macOS 保险箱与文件交付
 
-仅用于验证合成样本经 Touch ID、File Provider、系统文件选择器到达本机网页的流程。没有接入普通知识库或真实证件，不能用作生产保险库。没有安装浏览器扩展，也无需新建浏览器配置。
+适用于 macOS 14 及以上。将签名后的 `MnemoDelivery.app` 和 `mnemo` 放在同一目录，保留完整的 app 包。首次使用打开该 app 注册文件提供程序，在系统设置中启用 MnemoDelivery 文件提供程序。用 `mnemo vault init` 检查注册和启用状态，返回 `provider_enabled=true` 后即可申请交付。
 
-## 体验
+## 使用
 
-打开 http://127.0.0.1:18463/ 。首次使用按页面指引在系统设置启用 MnemoDelivery 文件提供程序。返回页面，选择材料并申请，用 Touch ID 确认。点击选择文件，在访达侧栏 Mnemo 位置选中唯一一份 PNG，点击「打开」。若未看到侧栏位置，在文件选择窗口按 ⇧⌘G 输入 ~/Library/CloudStorage/MnemoDelivery-Mnemo 。
+```sh
+mnemo vault init
+mnemo vault add --alias "备案材料"
+mnemo vault list
+mnemo vault request "$ID" --purpose "网站备案"
+mnemo vault status
+mnemo vault revoke
+```
 
-网页把文件原始字节上传给本机 Node 服务。服务只接受与原生组件本次生成的样本摘要相同的文件，收到后通知组件清空交付目录。未上传时，授权从生成样本起 180 秒后结束。不同材料每次单独申请，新的申请替换上一次。系统可能缓存文件，授权结束只表示撤下目录项目。
+新增时由用户在系统文件选择器中选中一个普通文件。将命令中的 `$ID` 设为返回的标识。申请时由系统执行本人验证，可使用 Touch ID 或系统允许的其他方式。通过后，在原浏览器或应用的文件选择器侧栏打开 Mnemo，选中本次授权的那份文件并确认。无需浏览器扩展。用户仍负责确认网站与上传目标，组件无法验证网站是否收件。
 
-## 开发与复验
+- 同一时间只交付一份材料。新的授权会替换上一次。180 秒后自动撤下，也可手动 revoke。授权期间共享容器包含解密后的临时文件，系统和接收方可能缓存副本。进程意外中断时，已登记的过期授权在下次访问时清理。
+- 修改操作为 `vault rename "$ID" --alias "新名称"`、`vault replace "$ID"` 和 `vault remove "$ID"`。均需系统验证。替换重新选文件并生成新密钥，删除后没有回收站。
+- 文件使用 Apple Encrypted Archive 流式加密。每个文件一把随机密钥，受本机数据保护钥匙串的 userPresence 约束。普通库只保存库标识和调用事件。加密文件在宿主应用沙盒 Application Support/Vault 中，按库标识和 scope 分开。目录元数据包括别名和扩展名，别名请勿包含证件号。
+- 保留原始文件。导入不会删除原件。复制普通库无法迁移保险箱密钥，丢失本机钥匙串或库标识可能导致材料无法取回。
+- Agent 通过 MCP 可以查询别名、申请、查看状态和撤销。接口不返回明文、路径和密钥。这里没有提供针对可控制桌面或直接读取已交付文件的 Agent 的操作系统级隔离。用途由申请方填写，请在批准时核实。
 
-需 macOS、Xcode、XcodeGen 和匹配的 Developer ID。将 project.yml、Share.swift、Provider.entitlements、Host.entitlements 中的 YOURTEAMID 统一替换为自己的 Apple 团队 ID。用 xcodegen generate 生成工程，构建 MnemoDelivery scheme。把签名后的 MnemoDelivery.app 安装至 ~/Applications，启动一次注册域。Site/server.mjs 使用本机 Node 标准库，仅绑定 IPv4 回环端口 18463。
+## 构建和验证
 
-在 mac-delivery 目录运行 `node Site/server.mjs` 启动网页服务，按 Ctrl+C 停止。
+在本目录运行 `task verify`，需要 Xcode、XcodeGen 和 Task。它执行加解密与篡改拒绝测试，并编译宿主和 File Provider。使用有对应应用标识权限的 Apple 开发者团队运行 `task package TEAM_ID="$TEAM_ID"`，由 Xcode 自动管理开发者描述文件并导出 Developer ID 签名组件到 `../native-cli/dist/`。该步骤会在独立测试组验证单文件替换、撤销、过期清理，用临时密钥确认非交互读取被拒绝，然后删除测试密钥。打包不包含公证、安装或发布。第三方构建需使用自己团队的应用标识和签名配置。
 
-在页面打开时，也可从本机命令行发起样本申请。请求不需要文件路径，identity 和 company 分别代表两个样本。授权和选择由用户完成。
-
-~~~sh
-curl -X POST -H 'Origin: http://127.0.0.1:18463' -H 'X-Mnemo: upload' http://127.0.0.1:18463/request/identity
-curl http://127.0.0.1:18463/state
-~~~
-
-验收时分别检查拒绝指纹、同一时间只有一项、选错文件不予收件、正确文件的字节数和摘要、收件后目录清空、切换样本及超时撤下。页面状态来自组件回调，不是对 Finder 当前画面的检测。普通本地进程仍可读取用户可访问的文件，本体验没有为外部 Agent 提供系统级隔离。
+交互验收请先使用无敏感内容的文件，检查拒绝授权、批准后仅出现一份文件、换文件和撤销。旧版 Site 页面仅适用于额外启用 `MNEMO_SAMPLE` 的合成样本构建，默认签名包不处理该页面的请求。

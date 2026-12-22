@@ -265,3 +265,215 @@ fn qwen_embeddings() {
     );
     assert!(!events.to_string().contains("订阅费用"));
 }
+
+#[test]
+fn upgrade_feedback_and_conflicts() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("数据 目录");
+    fs::create_dir_all(&dir).unwrap();
+    let db = rusqlite::Connection::open(dir.join("ordinary.sqlite3")).unwrap();
+    db.execute_batch(include_str!("../src/schema.sql")).unwrap();
+    db.execute_batch("INSERT INTO item(scope) VALUES('global'); INSERT INTO revision(id,version,title,summary,body,tags,kind,source) VALUES(1,1,'v1','','','','','');").unwrap();
+    let go = |a: &[&str]| call(&t, a);
+    assert_eq!(go(&["get", "1"])["title"], "v1");
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    go(&["update", "1", "--expected-version", "1", "--body", "alpha"]);
+    go(&["create", "--title", "v2", "--body", "alpha"]);
+    go(&["link", "1", "2", "--kind", "contradicts"]);
+    assert_eq!(
+        go(&["feedback", "1", "--expected-version", "1", "outdated"])["error"]["code"],
+        "version_conflict"
+    );
+    for rating in ["helpful", "misleading"] {
+        assert_eq!(
+            go(&["feedback", "1", "--expected-version", "2", rating])["rating"],
+            rating
+        );
+    }
+    let h = go(&["search", "alpha", "--mode", "hybrid"]);
+    assert_eq!(h["effective_mode"], "fts");
+    assert_eq!(h["data"][0]["id"], 2);
+    assert_eq!(h["data"][0]["conflict"], 1);
+    let review = go(&["review"]);
+    assert_eq!(review.as_array().unwrap().len(), 2);
+    assert!(review.to_string().contains("contradicts"));
+    assert!(review.to_string().contains("misleading"));
+    assert_eq!(
+        go(&["--scope", "project:b", "review"]),
+        serde_json::json!([])
+    );
+    assert_eq!(h["data"][1]["feedback"], -1.0);
+    go(&["archive", "2"]);
+    assert_eq!(go(&["search", "alpha"])["data"][0]["conflict"], 0);
+}
+
+#[test]
+#[ignore = "uses the pinned local Qwen GGUF"]
+fn semantic_lifecycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let go = |a: &[&str]| call(&tmp, a);
+    let status = go(&["model", "status"]);
+    let path = std::path::Path::new(status["path"].as_str().unwrap());
+    let body = "本产品会员订阅价格为每月二十九元，按月付费，可随时取消。";
+    go(&["create", "--title", "会员定价", "--body", body]);
+    go(&["create", "--title", "气象", "--body", "东京今天下雨"]);
+    go(&[
+        "--scope",
+        "project:b",
+        "create",
+        "--title",
+        "会员定价",
+        "--body",
+        body,
+    ]);
+    std::os::unix::fs::symlink(std::env::var_os("MNEMO_TEST_GGUF").unwrap(), path).unwrap();
+    assert_eq!(go(&["model", "download"])["downloaded"], false);
+    let query = || go(&["search", "开通账户需要多少钱", "--mode", "vector"]);
+    assert_eq!(query()["data"][0]["id"], 1);
+    assert_eq!(go(&["model", "index"])["indexed"], 0);
+    assert_eq!(
+        go(&["create", "--title", "会员定价说明", "--body", body])["id"],
+        4
+    );
+    let edges = go(&["related", "1"]);
+    assert!(
+        edges
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["origin"] == "semantic" && e["b"] == 4),
+        "{edges}"
+    );
+    go(&["link", "1", "4", "--kind", "evidence"]);
+    go(&[
+        "update",
+        "4",
+        "--expected-version",
+        "1",
+        "--title",
+        "天气",
+        "--body",
+        "东京今天下雨",
+    ]);
+    assert_eq!(go(&["related", "1"]).as_array().unwrap().len(), 1);
+    go(&["archive", "2"]);
+    assert_eq!(query()["data"].as_array().unwrap().len(), 2);
+    go(&["delete", "4", "--expected-version", "2"]);
+    let hits = go(&["search", "会员", "--mode", "hybrid"]);
+    assert_eq!(hits["effective_mode"], "hybrid");
+    assert_eq!(hits["data"].as_array().unwrap().len(), 1);
+    fs::remove_file(path).unwrap();
+    assert_eq!(
+        go(&["search", "会员", "--mode", "hybrid"])["effective_mode"],
+        "fts"
+    );
+}
+
+#[test]
+fn mcp_stdio_real_process() {
+    exercise_mcp(false)
+}
+
+#[test]
+#[ignore = "uses the pinned local Qwen GGUF"]
+fn mcp_real_inference() {
+    exercise_mcp(true)
+}
+
+fn exercise_mcp(with_model: bool) {
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let tmp = tempfile::tempdir().unwrap();
+    if with_model {
+        let parent = tmp.path().join("数据 目录/models");
+        fs::create_dir_all(&parent).unwrap();
+        std::os::unix::fs::symlink(
+            std::env::var_os("MNEMO_TEST_GGUF").unwrap(),
+            parent.join("Qwen3-Embedding-0.6B-Q4_K_M.gguf"),
+        )
+        .unwrap();
+    }
+    let mut child = cli(&tmp)
+        .args([
+            "--scope",
+            "project:test",
+            "--actor",
+            "peer",
+            "mcp",
+            "--offline",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut exchange = |message: Value| -> Value {
+        writeln!(input, "{message}").unwrap();
+        if message.get("id").is_none() {
+            return Value::Null;
+        }
+        let result: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(result["id"], message["id"], "{result}");
+        assert!(result.get("error").is_none(), "{result}");
+        result["result"].clone()
+    };
+    exchange(
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"integration","version":"1"}}}),
+    );
+    exchange(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    let tools = exchange(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+    assert!(
+        tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "search")
+    );
+    for (id, name, args) in [
+        (3, "create_knowledge", json!({"title":"月费","body":"价格"})),
+        (4, "search", json!({"query":"价格"})),
+        (
+            5,
+            "feedback_knowledge",
+            json!({"id":1,"expected_version":1,"rating":"helpful"}),
+        ),
+        (
+            6,
+            "update_knowledge",
+            json!({"id":1,"expected_version":1,"body":"-"}),
+        ),
+        (7, "get_knowledge", json!({"id":1})),
+    ] {
+        let r = exchange(
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}),
+        );
+        assert_ne!(r["isError"], true, "{r}");
+        if id == 7 {
+            let result: Value =
+                serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(result["body"], "-");
+            assert_eq!(result["version"], 2);
+        }
+        if id == 4 {
+            assert!(r.to_string().contains("月费"), "{r}");
+            let result: Value =
+                serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                result["effective_mode"],
+                if with_model { "hybrid" } else { "fts" }
+            );
+        }
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(call(&tmp, &["list"]), json!([]));
+    let events = call(&tmp, &["--scope", "project:test", "events"]);
+    assert_eq!(events.as_array().unwrap().len(), 5);
+    assert_eq!(events[0]["actor"], "peer");
+}

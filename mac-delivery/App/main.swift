@@ -3,7 +3,8 @@ import CryptoKit
 import FileProvider
 import LocalAuthentication
 
-// Only synthetic samples belong in this target. It has no access to the knowledge database.
+#if MNEMO_SAMPLE
+// The URL scheme handles synthetic samples only. Real grants use the signed CLI bridge.
 enum Sample: String {
     case identity, company
     var name: String { self == .identity ? "身份证正面" : "营业执照" }
@@ -36,7 +37,7 @@ final class Host: NSObject, NSApplicationDelegate {
                 NSFileProviderManager.add(domain) { _ in }
             }
         }
-        if let g = Grant.read() { current = g.token; schedule(g) }
+        if let g = Grant.read() { if g.space == "sample" { current = g.token; schedule(g) } }
         else { try? Grant.write(nil); refresh() }
     }
     private func refresh() {
@@ -61,7 +62,7 @@ final class Host: NSObject, NSApplicationDelegate {
         guard token == current else { return }
         context?.invalidate(); context=nil
         expiry?.invalidate()
-        do { try Grant.write(nil) } catch { report(token,"error"); return }
+        do { try Grant.write(nil, replacing: token) } catch { report(token,"error"); return }
         current=nil
         refresh()
         report(token,"closed")
@@ -97,7 +98,8 @@ final class Host: NSObject, NSApplicationDelegate {
                 guard ok else {self.current=nil; self.report(token,"cancelled");return}
                 do {
                     let bytes=try sample.image(token)
-                    let grant=Grant(token:token,name:sample.name+".png",expires:Date().addingTimeInterval(180),bytes:bytes)
+                    try bytes.write(to: Grant.staged(token), options: .atomic)
+                    let grant=Grant(token:token,name:sample.name+".png",expires:Date().addingTimeInterval(180),size:bytes.count,space:"sample",item:sample.rawValue)
                     try Grant.write(grant)
                     self.schedule(grant)
                     self.refresh()
@@ -107,6 +109,20 @@ final class Host: NSObject, NSApplicationDelegate {
         }
     }
 }
+#else
+final class Host: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ note: Notification) {
+        NSFileProviderManager.getDomainsWithCompletionHandler { domains,error in
+            if !domains.contains(where: { $0.identifier == domain.identifier }) && error == nil {
+                NSFileProviderManager.add(domain) { _ in }
+            }
+            if Grant.read() == nil { try? Grant.write(nil) }
+            Grant.signal()
+        }
+    }
+}
+#endif
+if CommandLine.arguments.dropFirst().first == "--vault" { Vault.run() }
 let app=NSApplication.shared
 let host=Host()
 app.delegate=host
