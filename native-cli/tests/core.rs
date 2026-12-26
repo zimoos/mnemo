@@ -1,16 +1,29 @@
 use serde_json::Value;
 use std::{fs, process::Command};
+
 fn cli(tmp: &tempfile::TempDir) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_mnemo"));
     c.env("MNEMO_CORE_DIR", tmp.path().join("数据 目录"));
+    c.env("MNEMO_DAEMON_DIR", tmp.path().join("daemon"));
+    c.env("MNEMO_NO_DAEMON", "1");
     c
 }
+
+fn cli_with_daemon(tmp: &tempfile::TempDir) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_mnemo"));
+    c.env("MNEMO_CORE_DIR", tmp.path().join("数据 目录"));
+    c.env("MNEMO_DAEMON_DIR", tmp.path().join("daemon"));
+    c.env_remove("MNEMO_NO_DAEMON");
+    c
+}
+
 fn call(tmp: &tempfile::TempDir, args: &[&str]) -> Value {
     let o = cli(tmp).args(args).output().unwrap();
     let v: Value = serde_json::from_slice(&o.stdout).unwrap_or_else(|_| panic!("{o:?}"));
     assert_eq!(o.status.success(), v.get("error").is_none(), "{o:?}");
     v
 }
+
 #[test]
 fn revisions_edges_search() {
     let t = tempfile::tempdir().unwrap();
@@ -29,9 +42,17 @@ fn revisions_edges_search() {
     assert_eq!(go(&["related", "1"]).as_array().unwrap().len(), 1);
     assert_eq!(go(&["link", "1", "2"])["changed"], true);
     assert_eq!(go(&["link", "2", "1"])["changed"], false);
+    let hit = go(&["search", "知识", "--mode", "hybrid"]);
+    assert_eq!(hit["data"][0]["id"], 2);
+    // Criterion #6 & #7: mandatory rating task + optional flywheel tasks
+    assert_eq!(hit["agent_tasks"]["required_task"]["mandatory"], true);
+    assert_eq!(hit["agent_tasks"]["required_task"]["targets"][0]["id"], 2);
     assert_eq!(
-        go(&["search", "知识", "--mode", "hybrid"])["data"][0]["id"],
-        2
+        hit["agent_tasks"]["optional_tasks"]["actions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
     );
     assert_eq!(
         go(&["update", "2", "--expected-version", "1", "--body", "测试"])["version"],
@@ -39,7 +60,9 @@ fn revisions_edges_search() {
     );
     assert_eq!(go(&["get", "2", "--version", "1"])["title"], "执行");
     assert_eq!(go(&["related", "2"])[0]["origin"], "manual");
-    assert_eq!(go(&["search", "知识"])["data"].as_array().unwrap().len(), 0);
+    let miss = go(&["search", "知识"]);
+    assert_eq!(miss["data"].as_array().unwrap().len(), 0);
+    assert!(miss["agent_tasks"]["required_task"].is_null());
     assert_eq!(go(&["archive", "2"])["state"], "archived");
     assert_eq!(go(&["list"]).as_array().unwrap().len(), 1);
     assert_eq!(go(&["unarchive", "2"])["state"], "active");
@@ -49,6 +72,145 @@ fn revisions_edges_search() {
     );
     assert_eq!(go(&["related", "1"]).as_array().unwrap().len(), 0);
 }
+
+#[test]
+fn flywheel_comments_batch_feedback_and_scope_search() {
+    let t = tempfile::tempdir().unwrap();
+    let go = |a: &[&str]| call(&t, a);
+    assert_eq!(
+        go(&[
+            "create",
+            "--title",
+            "全局发布规范",
+            "--body",
+            "发布前跑全量回归",
+            "--tags",
+            "release",
+            "--claim-type",
+            "procedure"
+        ])["id"],
+        1
+    );
+    assert_eq!(
+        go(&[
+            "--scope",
+            "project:alpha",
+            "create",
+            "--title",
+            "项目部署指南",
+            "--body",
+            "使用蓝绿部署发布服务",
+            "--tags",
+            "deploy"
+        ])["id"],
+        2
+    );
+    let scoped = go(&[
+        "--scope",
+        "project:alpha",
+        "search",
+        "发布",
+        "--include-global",
+        "--limit",
+        "5",
+    ]);
+    assert_eq!(scoped["data"].as_array().unwrap().len(), 2);
+    let limited = go(&[
+        "--scope",
+        "project:alpha",
+        "search",
+        "发布",
+        "--include-global",
+        "--limit",
+        "1",
+    ]);
+    assert_eq!(limited["data"].as_array().unwrap().len(), 1);
+    assert_eq!(limited["total_hits"], 2);
+
+    // Comment & batch feedback
+    let c = go(&["comment", "1", "--body", "Mac 本地验证通过"]);
+    assert_eq!(c["item_id"], 1);
+    assert_eq!(
+        go(&["feedback-batch", "1:1=helpful", "--comment", "准确好用"])["rated"],
+        1
+    );
+    let item = go(&["get", "1"]);
+    assert_eq!(item["feedback_summary"]["helpful"], 1);
+    assert_eq!(item["comments"].as_array().unwrap().len(), 2);
+    assert_eq!(item["agent_tasks"]["required_task"]["mandatory"], true);
+
+    // Skill & minimal mcp-config commands
+    let skill_out = cli(&t).arg("skill").output().unwrap();
+    assert!(skill_out.status.success());
+    assert!(String::from_utf8_lossy(&skill_out.stdout).contains("required_task"));
+    let cfg = go(&["mcp-config"]);
+    assert_eq!(cfg["mcpServers"]["mnemo"]["args"][0], "mcp");
+}
+
+#[test]
+fn universal_ingest_text_archive_sqlite_and_unknown_binary() {
+    let t = tempfile::tempdir().unwrap();
+    let inbox = t.path().join("inbox");
+    fs::create_dir_all(&inbox).unwrap();
+
+    // 1. Code file
+    fs::write(
+        inbox.join("cache.rs"),
+        "fn warmup_rocket_cache() { let ttl = 3600; }",
+    )
+    .unwrap();
+    // 2. Arbitrary unknown binary
+    fs::write(inbox.join("firmware.qzx9"), [0u8, 1, 2, 3, 255, 128, 64, 0]).unwrap();
+    // 3. SQLite database
+    let sample_db = rusqlite::Connection::open(inbox.join("metrics.sqlite3")).unwrap();
+    sample_db
+        .execute_batch("CREATE TABLE galaxy_revenue(month TEXT, amount INTEGER); INSERT INTO galaxy_revenue VALUES('2026-12', 999);")
+        .unwrap();
+    drop(sample_db);
+    // 4. HTML document
+    fs::write(
+        inbox.join("policy.html"),
+        "<html><body><h1>退款政策</h1><p>星际订阅支持三十天无理由退款。</p></body></html>",
+    )
+    .unwrap();
+
+    let res = call(&t, &["ingest", inbox.to_str().unwrap(), "--tags", "docs"]);
+    assert_eq!(res["ingested"], 4, "{res}");
+    assert_eq!(
+        call(&t, &["search", "warmup_rocket_cache"])["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        call(&t, &["search", "galaxy_revenue"])["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        call(&t, &["search", "无理由退款"])["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        call(&t, &["search", "firmware"])["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Re-ingest is idempotent (unchanged)
+    let res2 = call(&t, &["ingest", inbox.to_str().unwrap(), "--tags", "docs"]);
+    assert_eq!(res2["ingested"], 0);
+    assert_eq!(res2["unchanged"], 4);
+}
+
 #[test]
 fn resources() {
     let t = tempfile::tempdir().unwrap();
@@ -80,6 +242,7 @@ fn resources() {
     assert_eq!(go(&["remove-file", "3"])["deleted"], true);
     assert!(path.exists());
 }
+
 #[test]
 fn boundary_and_trace() {
     let t = tempfile::tempdir().unwrap();
@@ -108,6 +271,7 @@ fn boundary_and_trace() {
         assert!(!log.to_string().contains(secret));
     }
 }
+
 #[test]
 fn concurrent_update() {
     let t = tempfile::tempdir().unwrap();
@@ -129,6 +293,7 @@ fn concurrent_update() {
             .any(|o| String::from_utf8_lossy(&o.stdout).contains("version_conflict"))
     );
 }
+
 #[test]
 fn no_op_and_history_protection() {
     let t = tempfile::tempdir().unwrap();
@@ -279,7 +444,7 @@ fn upgrade_feedback_and_conflicts() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        2
+        3
     );
     go(&["update", "1", "--expected-version", "1", "--body", "alpha"]);
     go(&["create", "--title", "v2", "--body", "alpha"]);
@@ -315,7 +480,12 @@ fn upgrade_feedback_and_conflicts() {
 #[ignore = "uses the pinned local Qwen GGUF"]
 fn semantic_lifecycle() {
     let tmp = tempfile::tempdir().unwrap();
-    let go = |a: &[&str]| call(&tmp, a);
+    let go = |a: &[&str]| {
+        let o = cli_with_daemon(&tmp).args(a).output().unwrap();
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap_or_else(|_| panic!("{o:?}"));
+        assert_eq!(o.status.success(), v.get("error").is_none(), "{o:?}");
+        v
+    };
     let status = go(&["model", "status"]);
     let path = std::path::Path::new(status["path"].as_str().unwrap());
     let body = "本产品会员订阅价格为每月二十九元，按月付费，可随时取消。";
@@ -332,11 +502,19 @@ fn semantic_lifecycle() {
     ]);
     std::os::unix::fs::symlink(std::env::var_os("MNEMO_TEST_GGUF").unwrap(), path).unwrap();
     assert_eq!(go(&["model", "download"])["downloaded"], false);
+    assert_eq!(go(&["model", "index"])["indexed"], 2);
     let query = || go(&["search", "开通账户需要多少钱", "--mode", "vector"]);
     assert_eq!(query()["data"][0]["id"], 1);
     assert_eq!(go(&["model", "index"])["indexed"], 0);
     assert_eq!(
-        go(&["create", "--title", "会员定价说明", "--body", body])["id"],
+        go(&[
+            "--sync-index",
+            "create",
+            "--title",
+            "会员定价说明",
+            "--body",
+            body
+        ])["id"],
         4
     );
     let edges = go(&["related", "1"]);
@@ -350,6 +528,7 @@ fn semantic_lifecycle() {
     );
     go(&["link", "1", "4", "--kind", "evidence"]);
     go(&[
+        "--sync-index",
         "update",
         "4",
         "--expected-version",
@@ -366,11 +545,13 @@ fn semantic_lifecycle() {
     let hits = go(&["search", "会员", "--mode", "hybrid"]);
     assert_eq!(hits["effective_mode"], "hybrid");
     assert_eq!(hits["data"].as_array().unwrap().len(), 1);
+    assert_eq!(hits["agent_tasks"]["required_task"]["mandatory"], true);
     fs::remove_file(path).unwrap();
     assert_eq!(
         go(&["search", "会员", "--mode", "hybrid"])["effective_mode"],
         "fts"
     );
+    let _ = go(&["daemon", "stop"]);
 }
 
 #[test]
@@ -398,7 +579,12 @@ fn exercise_mcp(with_model: bool) {
         )
         .unwrap();
     }
-    let mut child = cli(&tmp)
+    let mut cmd = if with_model {
+        cli_with_daemon(&tmp)
+    } else {
+        cli(&tmp)
+    };
+    let mut child = cmd
         .args([
             "--scope",
             "project:test",
@@ -428,20 +614,31 @@ fn exercise_mcp(with_model: bool) {
     );
     exchange(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
     let tools = exchange(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
-    assert!(
-        tools["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["name"] == "search")
-    );
+    let tool_names: Vec<&str> = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for expected in [
+        "search",
+        "list_knowledge",
+        "ingest_file",
+        "comment_knowledge",
+        "archive_knowledge",
+        "delete_knowledge",
+        "unlink",
+        "daemon_status",
+    ] {
+        assert!(tool_names.contains(&expected), "missing tool {expected}");
+    }
     for (id, name, args) in [
         (3, "create_knowledge", json!({"title":"月费","body":"价格"})),
         (4, "search", json!({"query":"价格"})),
         (
             5,
             "feedback_knowledge",
-            json!({"id":1,"expected_version":1,"rating":"helpful"}),
+            json!({"id":1,"expected_version":1,"rating":"helpful","comment":"准确"}),
         ),
         (
             6,
@@ -468,6 +665,7 @@ fn exercise_mcp(with_model: bool) {
                 result["effective_mode"],
                 if with_model { "hybrid" } else { "fts" }
             );
+            assert_eq!(result["agent_tasks"]["required_task"]["mandatory"], true);
         }
     }
     drop(input);
@@ -476,4 +674,7 @@ fn exercise_mcp(with_model: bool) {
     let events = call(&tmp, &["--scope", "project:test", "events"]);
     assert_eq!(events.as_array().unwrap().len(), 5);
     assert_eq!(events[0]["actor"], "peer");
+    if with_model {
+        let _ = cli_with_daemon(&tmp).args(["daemon", "stop"]).output();
+    }
 }

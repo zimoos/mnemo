@@ -15,10 +15,11 @@ struct Client {
 }
 
 impl Client {
-    fn start(bin: &Path, dir: &Path, actor: &str) -> Self {
+    fn start(bin: &Path, dir: &Path, daemon_dir: &Path, actor: &str) -> Self {
         let mut child = Command::new(bin)
             .arg("--data-dir")
             .arg(dir)
+            .env("MNEMO_DAEMON_DIR", daemon_dir)
             .args(["--actor", actor, "mcp", "--offline"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -65,42 +66,97 @@ impl Drop for Client {
     }
 }
 
+fn call_daemon(bin: &Path, dir: &Path, daemon_dir: &Path, args: &[&str]) -> Value {
+    let o = Command::new(bin)
+        .arg("--data-dir")
+        .arg(dir)
+        .env("MNEMO_DAEMON_DIR", daemon_dir)
+        .args(args)
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap_or_else(|_| panic!("{o:?}"));
+    assert!(o.status.success(), "{v}");
+    v
+}
+
 #[test]
 fn mcp_repeated_disconnects() {
     let dir = tempfile::tempdir().unwrap();
+    let ddir = dir.path().join("daemon");
+    let bin = Path::new(env!("CARGO_BIN_EXE_mnemo"));
     for _ in 0..3 {
         let mut clients: Vec<_> = (0..4)
-            .map(|i| {
-                Client::start(
-                    Path::new(env!("CARGO_BIN_EXE_mnemo")),
-                    dir.path(),
-                    &format!("agent-{i}"),
-                )
-            })
+            .map(|i| Client::start(bin, dir.path(), &ddir, &format!("agent-{i}")))
             .collect();
         for c in &mut clients {
             c.finish();
         }
     }
+    let _ = call_daemon(bin, dir.path(), &ddir, &["daemon", "stop"]);
+}
+
+#[test]
+fn daemon_single_instance_unload_and_stop_respect() {
+    let dir = tempfile::tempdir().unwrap();
+    let ddir = dir.path().join("daemon");
+    let bin = Path::new(env!("CARGO_BIN_EXE_mnemo"));
+
+    // Race 10 concurrent starts -> strictly 1 winning daemon PID.
+    let children: Vec<_> = (0..10)
+        .map(|_| {
+            Command::new(bin)
+                .env("MNEMO_CORE_DIR", dir.path())
+                .env("MNEMO_DAEMON_DIR", &ddir)
+                .args(["daemon", "start"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let mut pids = std::collections::HashSet::new();
+    for c in children {
+        let out = c.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["running"], true);
+        pids.insert(v["pid"].as_u64().unwrap());
+    }
+    assert_eq!(pids.len(), 1, "expected exactly 1 daemon PID, got {pids:?}");
+
+    let status = call_daemon(bin, dir.path(), &ddir, &["daemon", "status"]);
+    assert_eq!(status["running"], true);
+    assert_eq!(
+        call_daemon(bin, dir.path(), &ddir, &["daemon", "unload"])["unloaded"],
+        true
+    );
+    assert_eq!(
+        call_daemon(bin, dir.path(), &ddir, &["daemon", "stop"])["stopped"],
+        true
+    );
+
+    let after = call_daemon(bin, dir.path(), &ddir, &["daemon", "status"]);
+    assert_eq!(after["running"], false);
+    assert_eq!(after["stopped_by_user"], true);
+
+    // Confirm PID exited cleanly (zero orphan)
+    let pid = (*pids.iter().next().unwrap()).to_string();
+    assert!(
+        !Command::new("/bin/ps")
+            .args(["-p", &pid, "-o", "state="])
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "daemon PID {pid} still alive after stop"
+    );
 }
 
 #[test]
 #[ignore = "uses the pinned local Qwen GGUF"]
 fn share_and_recover() {
     let dir = tempfile::tempdir().unwrap();
-    // Give this test its own executable identity so it cannot kill or
-    // accidentally delegate work to another test's compute owner.
-    let bin = dir.path().join("mnemo");
-    fs::copy(env!("CARGO_BIN_EXE_mnemo"), &bin).unwrap();
-    let mut clients: Vec<_> = (0..4)
-        .map(|i| Client::start(&bin, dir.path(), &format!("agent-{i}")))
-        .collect();
-    clients[0].send(
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
-            "name":"create_knowledge","arguments":{"title":"费用","body":"每月二十九元"}
-        }}),
-    );
-    assert_ne!(clients[0].read()["result"]["isError"], true);
+    let ddir = dir.path().join("daemon");
+    let bin = Path::new(env!("CARGO_BIN_EXE_mnemo"));
     let models = dir.path().join("models");
     fs::create_dir_all(&models).unwrap();
     std::os::unix::fs::symlink(
@@ -108,6 +164,18 @@ fn share_and_recover() {
         models.join("Qwen3-Embedding-0.6B-Q4_K_M.gguf"),
     )
     .unwrap();
+
+    let mut clients: Vec<_> = (0..4)
+        .map(|i| Client::start(bin, dir.path(), &ddir, &format!("agent-{i}")))
+        .collect();
+    clients[0].send(
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+            "name":"create_knowledge","arguments":{"title":"费用","body":"每月二十九元"}
+        }}),
+    );
+    assert_ne!(clients[0].read()["result"]["isError"], true);
+    let _ = call_daemon(bin, dir.path(), &ddir, &["model", "index"]);
+
     for round in [3, 4] {
         for c in &mut clients {
             c.send(
@@ -122,39 +190,27 @@ fn share_and_recover() {
                 serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
             assert_eq!(result["effective_mode"], "hybrid");
             assert_eq!(result["data"][0]["id"], 1);
+            assert_eq!(result["agent_tasks"]["required_task"]["mandatory"], true);
         }
-        let pids = clients
-            .iter()
-            .map(|c| c.child.id().to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let open = Command::new("/usr/sbin/lsof")
-            .args(["-nP", "-a", "-p", &pids, "-U"])
-            .output()
-            .unwrap();
-        let text = String::from_utf8(open.stdout).unwrap();
-        let holders: Vec<_> = text.lines().filter(|l| l.contains("qwen.sock")).collect();
-        assert_eq!(holders.len(), 1, "{text}");
+        let dstatus = call_daemon(bin, dir.path(), &ddir, &["daemon", "status"]);
+        assert_eq!(dstatus["running"], true);
+        assert_eq!(dstatus["model_loaded"], true);
         if round == 3 {
-            let pid = holders[0]
-                .split_whitespace()
-                .nth(1)
-                .unwrap()
-                .parse::<u32>()
-                .unwrap();
-            let index = clients.iter().position(|c| c.child.id() == pid).unwrap();
-            drop(clients.remove(index));
+            // Restart daemon mid-session and confirm all MCP clients recover transparently.
+            let _ = call_daemon(bin, dir.path(), &ddir, &["daemon", "restart"]);
         }
     }
     for c in &mut clients {
         c.finish();
     }
+    let _ = call_daemon(bin, dir.path(), &ddir, &["daemon", "stop"]);
     let db = rusqlite::Connection::open(dir.path().join("ordinary.sqlite3")).unwrap();
     let count = |sql| db.query_row(sql, [], |r| r.get::<_, usize>(0)).unwrap();
     assert_eq!(count("SELECT count(*) FROM embedding"), 1);
+    assert_eq!(count("SELECT count(*) FROM chunk_embedding"), 1);
     assert_eq!(
         count("SELECT count(*) FROM event WHERE op='search' AND outcome='ok'"),
-        7
+        8
     );
     assert_eq!(
         count("SELECT count(DISTINCT actor) FROM event WHERE op='search'"),
@@ -167,6 +223,7 @@ fn share_and_recover() {
 #[test]
 fn parent_exit_with_inherited_stdin() {
     let dir = tempfile::tempdir().unwrap();
+    let ddir = dir.path().join("daemon");
     let mut launcher = Command::new("/bin/sh")
         .args([
             "-c",
@@ -177,6 +234,7 @@ fn parent_exit_with_inherited_stdin() {
             "--offline",
         ])
         .env("MNEMO_CORE_DIR", dir.path())
+        .env("MNEMO_DAEMON_DIR", &ddir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -207,4 +265,10 @@ fn parent_exit_with_inherited_stdin() {
         std::thread::sleep(Duration::from_millis(250));
     }
     drop(input);
+    let _ = call_daemon(
+        Path::new(env!("CARGO_BIN_EXE_mnemo")),
+        dir.path(),
+        &ddir,
+        &["daemon", "stop"],
+    );
 }

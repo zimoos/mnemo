@@ -17,7 +17,15 @@ jieba-rs = "0.8"
 llama-cpp-2 = { version = "=0.1.161", default-features = false, features = ["metal"] }
 sha2 = "0.10"
 rmcp = { version = "3.16.0", default-features = false, features = ["server", "transport-io", "macros"] }
-tokio = { version = "1.55.0", features = ["rt", "macros", "sync", "time"] }
+tokio = { version = "1.55.0", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tokio-util = { version = "0.7", features = ["codec", "rt"] }
+futures = "0.3"
+rayon = "1.12"
+simsimd = "6.5"
+fd-lock = "4.0"
+infer = "0.22"
+text-splitter = { version = "0.33", features = ["markdown"] }
+kreuzberg = { version = "4.10.4", default-features = false, features = ["tokio-runtime", "simd-utf8", "office", "excel", "iwork", "email", "archives", "html", "xml", "quality", "chunking"] }
 serde = { version = "1.0.230", features = ["derive"] }
 schemars = "1.2.3"
 

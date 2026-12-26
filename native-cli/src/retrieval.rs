@@ -1,174 +1,204 @@
-// SQLite stores only current normalized vectors. The primary key is also
-// the knowledge id; exact cosine ranking needs no separate index service.
-use crate::{knowledge, model::SHA256, rows};
+// Hybrid recall combining:
+// - Improved stopword-filtered SQLite FTS5 BM25 (strict AND prioritized over OR)
+// - Multi-chunk semantic similarity using rayon + simsimd ARM NEON dot product
+// - RRF fusion + feedback adjustment + conflict signal
+// - Non-blocking background indexing enqueue (never stalls reads on full backlog)
+// - Flywheel micro-task payloads (mandatory post-use rating + optional feedback tasks)
+use crate::{
+    flywheel, indexer, knowledge,
+    model::{self, SHA256},
+    rows,
+};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
-fn cosine(blob: &[u8], query: &[f32]) -> f32 {
-    blob.as_chunks::<4>()
-        .0
-        .iter()
-        .zip(query)
-        .map(|(x, y)| f32::from_le_bytes(*x) * y)
-        .sum()
+pub struct SearchOptions<'a> {
+    pub scope: &'a str,
+    pub query: &'a str,
+    pub mode: &'a str,
+    pub limit: usize,
+    pub offset: usize,
+    pub include_global: bool,
+    pub tag: Option<&'a str>,
+    pub claim_type: Option<&'a str>,
 }
 
-fn candidates(db: &Connection, s: &str, query: &[f32]) -> Result<Vec<(i64, f32)>> {
-    let mut stmt = db.prepare(
-        "SELECT e.id,e.vector FROM embedding e JOIN current_item c USING(id,version)
-        WHERE c.scope=? AND c.state='active' AND e.model=?",
-    )?;
-    let scores = stmt.query_map(params![s, SHA256], |r| {
-        Ok((r.get(0)?, cosine(r.get_ref(1)?.as_blob()?, query)))
-    })?;
-    Ok(scores.collect::<rusqlite::Result<_>>()?)
-}
-
-fn store(db: &mut Connection, s: &str, id: i64, version: i64, v: &[f32]) -> Result<bool> {
-    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    // A concurrent edit while inference was running must win.
-    tx.execute(
-        "DELETE FROM embedding WHERE id=? AND model<>?",
-        params![id, SHA256],
-    )?;
-    if tx.execute(
-        "INSERT OR IGNORE INTO embedding SELECT id,version,?1,?2 FROM current_item
-        WHERE id=?3 AND version=?4 AND scope=?5 AND state='active'",
-        params![SHA256, bytes, id, version, s],
-    )? == 0
-    {
-        return Ok(false);
+fn make_snippet(text: &str, query: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
     }
-    for (peer, score) in candidates(&tx, s, v)? {
-        if id == peer || score < 0.82 {
-            continue;
-        }
-        let kind = if score >= 0.95 {
-            "duplicate_candidate"
-        } else {
-            "related"
-        };
-        tx.execute(
-            "INSERT INTO edge SELECT ?1,?2,?3,'semantic' WHERE NOT EXISTS(
-          SELECT 1 FROM edge WHERE ((a=?1 AND b=?2) OR (a=?2 AND b=?1))
-          AND (kind IN ('contradicts','related') OR origin='body'))",
-            params![id.min(peer), id.max(peer), kind],
-        )?;
+    let lower_text = trimmed.to_lowercase();
+    let first_pos = query
+        .split_whitespace()
+        .filter_map(|term| lower_text.find(&term.to_lowercase()))
+        .min()
+        .unwrap_or(0);
+    // Align byte offset cleanly to a UTF-8 char boundary.
+    let mut start = first_pos.saturating_sub(80);
+    while start > 0 && !trimmed.is_char_boundary(start) {
+        start -= 1;
     }
-    tx.commit()?;
-    Ok(true)
-}
-
-pub fn refresh(
-    db: &mut Connection,
-    s: &str,
-    only: Option<i64>,
-    root: &Path,
-    session: &crate::Compute,
-) -> Result<Value> {
-    // Claim the backlog before taking a snapshot. A second client will
-    // see committed embeddings instead of inferring the same revisions.
-    let claim = std::fs::File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(root.join(".index.lock"))?;
-    claim.lock()?;
-    let pending: Vec<(i64, i64)> = db
-        .prepare(
-            "SELECT c.id,c.version FROM current_item c LEFT JOIN embedding e
-        ON c.id=e.id AND c.version=e.version AND e.model=?1 WHERE scope=?2 AND state='active'
-        AND e.id IS NULL AND (?3 IS NULL OR c.id=?3) ORDER BY c.id",
-        )?
-        .query_map(params![SHA256, s, only], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut indexed = 0;
-    for (id, ver) in pending {
-        use rusqlite::OptionalExtension;
-        let text: Option<String> = db
-            .query_row(
-                "SELECT title||char(10)||summary||char(10)||body||char(10)||tags
-            FROM current_item WHERE scope=? AND id=? AND version=? AND state='active'",
-                params![s, id, ver],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(text) = text {
-            let v = session.embed(root, &text, true)?;
-            indexed += usize::from(store(db, s, id, ver, &v)?);
-        }
+    let slice = &trimmed[start..];
+    let preview: String = slice.chars().take(240).collect();
+    if start > 0 {
+        format!("...{preview}")
+    } else {
+        preview
     }
-    Ok(json!({"indexed":indexed}))
 }
 
 pub fn search(
-    session: &crate::Compute,
-    db: &mut Connection,
+    compute: &crate::Compute,
+    db: &Connection,
     root: &Path,
-    s: &str,
-    q: &str,
-    mode: &str,
+    opts: &SearchOptions<'_>,
 ) -> Result<Value> {
-    ensure!(!q.trim().is_empty(), "invalid_query");
-    let mut effective = mode;
-    let mut reason = None;
+    ensure!(!opts.query.trim().is_empty(), "invalid_query");
+
+    let mut scopes: Vec<&str> = vec![opts.scope];
+    if opts.include_global && opts.scope != "global" {
+        scopes.push("global");
+    }
+
+    let mut pending_index_count = 0i64;
+    for sc in &scopes {
+        pending_index_count += indexer::count_pending(db, sc);
+    }
+
+    let mut effective = opts.mode;
+    let mut reason: Option<&'static str> = None;
     let mut query_vector = None;
-    if mode != "fts" {
-        let result = (|| -> Result<_> {
-            let query = session.embed(root, q, false)?;
-            refresh(db, s, None, root, session)?;
-            Ok(query)
-        })();
-        match result {
-            Ok(query) => query_vector = Some(query),
-            Err(e) if mode == "hybrid" => {
+
+    if opts.mode != "fts" {
+        if !model::is_present(root) {
+            if opts.mode == "hybrid" {
                 effective = "fts";
-                reason = Some(crate::error_code(&e));
+                reason = Some("model_unavailable");
+            } else {
+                anyhow::bail!("model_unavailable");
             }
-            Err(e) => return Err(e),
+        } else {
+            // If items are missing embeddings, enqueue background parallel indexing
+            // instead of blocking this search read!
+            if pending_index_count > 0 {
+                for sc in &scopes {
+                    compute.enqueue_index(root, sc, None);
+                }
+            }
+            match compute.embed(root, opts.query, false) {
+                Ok(qvec) => query_vector = Some(qvec),
+                Err(e) if opts.mode == "hybrid" => {
+                    effective = "fts";
+                    reason = Some(crate::error_code(&e));
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
-    // Both ranking channels and the returned revisions see one snapshot.
-    let snapshot = db.transaction()?;
-    let db = &*snapshot;
-    let mut semantic = match query_vector {
-        Some(query) => candidates(db, s, &query)?,
-        None => Vec::new(),
+
+    // Parallel SIMD search over chunk embeddings (never writes inside search).
+    let chunk_hits: HashMap<i64, (f32, String)> = match query_vector {
+        Some(ref qv) => indexer::search_chunks(db, &scopes, qv)?,
+        None => HashMap::new(),
     };
+
     let mut ranks = HashMap::<i64, f64>::new();
+    let mut snippets = HashMap::<i64, String>::new();
+
     if effective != "vector" {
-        for (i, id) in knowledge::keyword_ids(session, db, s, q)?
+        for (i, id) in knowledge::keyword_ids(compute, db, &scopes, opts.query)?
             .into_iter()
             .enumerate()
         {
             ranks.insert(id, 1.0 / (61 + i) as f64);
         }
     }
-    semantic.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    for (i, (id, score)) in semantic.into_iter().enumerate() {
+
+    let mut semantic_list: Vec<(i64, f32, String)> = chunk_hits
+        .into_iter()
+        .map(|(id, (score, snip))| (id, score, snip))
+        .collect();
+    semantic_list.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+
+    for (i, (id, score, snip)) in semantic_list.into_iter().enumerate() {
         if effective == "hybrid" && score < 0.45 {
             continue;
         }
         *ranks.entry(id).or_default() += 1.0 / (61 + i) as f64;
+        if !snip.trim().is_empty() {
+            snippets.entry(id).or_insert(snip);
+        }
     }
+
+    let scope_json = serde_json::to_string(&scopes)?;
     let ids = serde_json::to_string(&ranks.keys().collect::<Vec<_>>())?;
-    let mut hits=rows(db,"SELECT c.id,c.title,c.summary,c.version,
-        coalesce((SELECT avg(CASE rating WHEN 'helpful' THEN 1.0 ELSE -1.0 END)
-          FROM feedback f WHERE f.id=c.id AND f.version=c.version),0.0) AS feedback,
-        EXISTS(SELECT 1 FROM edge e JOIN item i ON i.id=CASE WHEN e.a=c.id THEN e.b ELSE e.a END
-          WHERE (e.a=c.id OR e.b=c.id) AND e.kind='contradicts' AND i.state='active') AS conflict
-        FROM current_item c WHERE c.scope=? AND c.state='active' AND c.id IN (SELECT value FROM json_each(?))",
-        params![s,ids])?;
-    let list = hits.as_array_mut().unwrap();
-    for h in list.iter_mut() {
-        let score =
-            ranks[&h["id"].as_i64().unwrap()] * (1.0 + 0.1 * h["feedback"].as_f64().unwrap());
-        h["score"] = json!(score);
+    let mut hits = rows(
+        db,
+        "SELECT c.id, c.scope, c.title, c.summary, c.body, c.tags, c.kind, c.version,
+                coalesce((SELECT avg(CASE rating WHEN 'helpful' THEN 1.0 ELSE -1.0 END)
+                  FROM feedback f WHERE f.id=c.id AND f.version=c.version), 0.0) AS feedback,
+                EXISTS(SELECT 1 FROM edge e JOIN item i ON i.id=CASE WHEN e.a=c.id THEN e.b ELSE e.a END
+                  WHERE (e.a=c.id OR e.b=c.id) AND e.kind='contradicts' AND i.state='active') AS conflict,
+                coalesce((SELECT group_concat(
+                    CASE WHEN coalesce(rx.extracted_text,'') = c.body THEN '' ELSE coalesce(rx.extracted_text,'') END,
+                    char(10)
+                  )
+                  FROM attachment a
+                  JOIN resource_extract rx ON rx.resource_id=a.resource
+                  WHERE a.id=c.id AND a.version=c.version), '') AS _extract
+         FROM current_item c
+         WHERE c.scope IN (SELECT value FROM json_each(?1))
+           AND c.state='active'
+           AND c.id IN (SELECT value FROM json_each(?2))",
+        params![scope_json, ids],
+    )?;
+
+    let mut list = std::mem::take(hits.as_array_mut().unwrap());
+    // Apply optional tag / claim_type filters.
+    if let Some(tag_filter) = opts.tag {
+        let needle = tag_filter.trim().to_ascii_lowercase();
+        list.retain(|h| {
+            h["tags"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .contains(&needle)
+        });
     }
+    if let Some(ct_filter) = opts.claim_type {
+        list.retain(|h| h["kind"].as_str() == Some(ct_filter));
+    }
+
+    for h in list.iter_mut() {
+        let id = h["id"].as_i64().unwrap();
+        let score = ranks[&id] * (1.0 + 0.1 * h["feedback"].as_f64().unwrap_or(0.0));
+        h["score"] = json!(score);
+
+        let obj = h.as_object_mut().unwrap();
+        let body = obj
+            .remove("body")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let extract_text = obj
+            .remove("_extract")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+
+        let snip = snippets.remove(&id).unwrap_or_else(|| {
+            if !body.trim().is_empty() {
+                make_snippet(&body, opts.query)
+            } else {
+                make_snippet(&extract_text, opts.query)
+            }
+        });
+        if !snip.is_empty() {
+            obj.insert("snippet".into(), json!(snip));
+        }
+    }
+
     list.sort_by(|a, b| {
         b["score"]
             .as_f64()
@@ -176,7 +206,32 @@ pub fn search(
             .total_cmp(&a["score"].as_f64().unwrap())
             .then(a["id"].as_i64().cmp(&b["id"].as_i64()))
     });
-    Ok(
-        json!({"data":hits,"requested_mode":mode,"effective_mode":effective,"degraded_reason":reason}),
-    )
+
+    let total_hits = list.len();
+    let sliced: Vec<Value> = if opts.limit == 0 {
+        list.into_iter().skip(opts.offset).collect()
+    } else {
+        list.into_iter()
+            .skip(opts.offset)
+            .take(opts.limit)
+            .collect()
+    };
+
+    let targets = flywheel::targets_from_hits(&sliced);
+    let agent_tasks = flywheel::build_agent_tasks(&targets);
+
+    Ok(json!({
+        "data": sliced,
+        "total_hits": total_hits,
+        "requested_mode": opts.mode,
+        "effective_mode": effective,
+        "degraded_reason": reason,
+        "pending_index_count": pending_index_count,
+        "agent_tasks": agent_tasks,
+    }))
+}
+
+#[allow(dead_code)]
+fn _unused_sha_check() -> &'static str {
+    SHA256
 }
