@@ -9,33 +9,44 @@ Rust + clap + SQLite WAL/FTS5 + `jieba-rs` + `kreuzberg`（纯 Rust 多格式解
 ## 常用命令
 
 ```sh
-# 知识写入、更新、版本、评论与反馈
-mnemo create --title "发布流程" --body "先检查版本" --tags release --claim-type procedure
+# 知识写入、更新、版本、标签、自定义属性、评论与反馈
+mnemo create --title "发布流程" --body "先检查版本" --tags release --claim-type procedure --location 北京 --occurred-at 2026-12-28 --people 小明 --attr env=prod
 mnemo update 1 --expected-version 1 --body "先检查版本再跑门禁"
-mnemo comment 1 --body "已在 macOS 15 复核"
+mnemo tag add 1 灰度,上线             # 增量追加（静默去重，不涨版本、不重置向量）
+mnemo tag remove 1 灰度
+mnemo tag rename 上线 发布
+mnemo tags                           # 查看全库标签及计数
+mnemo attr add 1 env=prod owner=team # 无限自定义属性（静默去重，不重置向量）
+mnemo attr set 1 env staging prod
+mnemo attr remove 1 owner
+mnemo attrs 1
+mnemo comment 1 --body "已在 macOS 15 复核" # 评论自动纳入全文检索
 mnemo feedback 1 --expected-version 2 helpful --comment "准确可用"
 mnemo feedback-batch 1:2=helpful,2:1=outdated --comment "批量核验"
 mnemo get 1
 mnemo history 1
-mnemo list --limit 20
+mnemo list --limit 20 --tag 发布 --attr env=prod --after 2026-01-01
 mnemo archive 1
 mnemo unarchive 1
 mnemo delete 1 --expected-version 2
 
-# 万物入库（PDF/扫描件 OCR、图片 OCR、DOCX/XLSX/PPTX/iWork、邮件、压缩包、HTML、SQLite、代码、任意未知二进制）
-mnemo ingest ./notes.pdf --tags docs
+# 万物入库（PDF/扫描件 OCR、图片 OCR+EXIF时间/GPS/人脸数、DOCX/XLSX/PPTX/iWork、邮件、压缩包、HTML、SQLite、代码、任意未知二进制）
+mnemo ingest ./notes.pdf --tags docs --attr category=spec
 mnemo ingest ./project-docs --recursive
 mnemo add-file ./raw.bin
 mnemo files --query raw
 mnemo file 1
 
-# 检索（WAL 快照直读 + 分段向量 SIMD 融合 + 必选/可选飞轮任务）
-mnemo search "发布前检查" --mode hybrid --limit 10 --include-global --tag release
+# 检索（WAL 快照直读 + 分段向量 SIMD 融合 + 多标签/多属性/时间筛选 + 完整翻页 + 1跳关联线索 + 飞轮任务）
+mnemo search "发布前检查" --mode hybrid --limit 10 --offset 0 --include-global --tag 发布 --attr env=prod --after 2026-01-01
+mnemo search --tag 杭州 --tag 老婆 --after 2025-01-01 --before 2025-12-31
 
-# 关系与复核
-mnemo link 1 2 --kind contradicts
+# 开放式关系图谱（支持任意自定义关系名、权重与备注、删除并永久拉黑误建自动边）与复核
+mnemo link 1 2 --kind contradicts --note "新规范替代旧规范"
+mnemo link 1 3 --kind depicts --weight 1.0
 mnemo unlink 1 2 --kind contradicts
-mnemo related 1
+mnemo unlink 1 4 --origin semantic   # 删除并拉黑误建自动边，重算索引不再重连
+mnemo related 1 --limit 20
 mnemo review
 mnemo events --limit 50
 

@@ -21,27 +21,27 @@ pub fn build_optional_tasks(has_hits: bool) -> Value {
     if has_hits {
         actions.push(json!({
             "action": "amend",
-            "when": "发现知识过时、有错漏或方案已演进时，直接修正更新版本",
-            "cli": "mnemo update <id> --expected-version <version> --body \"...\" --summary \"...\"",
-            "mcp_tool": "update_knowledge"
+            "when": "发现知识过时、有错漏或方案已演进时，直接修正更新版本，或增删标签/自定义属性",
+            "cli": "mnemo update <id> --expected-version <version> --body \"...\"  |  mnemo tag add <id> <tags>  |  mnemo attr add <id> key=value",
+            "mcp_tool": "update_knowledge / tag_add / attr_add"
         }));
         actions.push(json!({
             "action": "comment",
-            "when": "有补充上下文、边界条件、踩坑提醒或核验备注时，留下评论批注",
+            "when": "有补充上下文、边界条件、踩坑提醒或核验备注时，留下评论批注（自动纳入搜索）",
             "cli": "mnemo comment <id> --body \"...\"",
             "mcp_tool": "comment_knowledge"
         }));
         actions.push(json!({
             "action": "link",
-            "when": "发现知识之间存在依赖、细化、证据支撑或相互矛盾时，建立关系边",
-            "cli": "mnemo link <from_id> <to_id> --kind related|contradicts|depends_on|refines|derived_from|alternative_to|example_of|evidence",
+            "when": "发现知识之间存在依赖、细化、人物/地点归属或相互矛盾时，建立自定义关系边（支持任意关系名）",
+            "cli": "mnemo link <from_id> <to_id> --kind <any_kind> [--note \"...\"]",
             "mcp_tool": "link"
         }));
     }
     actions.push(json!({
         "action": "create_or_ingest",
-        "when": "本次沉淀出库内尚无的新结论、排障经验或重要文档/图片/表格时，新增入库",
-        "cli": "mnemo create --title \"...\" --body \"...\"  或  mnemo ingest <file_or_dir>",
+        "when": "本次沉淀出库内尚无的新结论、排障经验或重要文档/图片/表格时，新增入库（可附带 --location/--occurred-at/--people/--topic 及任意 --attr k=v，自动静默去重）",
+        "cli": "mnemo create --title \"...\" --body \"...\" [--attr k=v]  或  mnemo ingest <file_or_dir>",
         "mcp_tool": "create_knowledge / ingest_file"
     }));
 
@@ -135,44 +135,45 @@ pub fn parse_feedback_batch(spec: &str) -> Result<Vec<(i64, i64, String)>> {
 pub fn skill_instructions() -> &'static str {
     r#"---
 name: mnemo
-description: Local high-speed knowledge base for people and Agents (CLI-first, zero MCP overhead). Search before answering, ingest any file format, rate used knowledge, and feed improvements back.
+description: Local high-speed knowledge base for people and Agents (CLI-first, zero MCP overhead). Search with tags/attrs/time/pagination, ingest any file format, rate used knowledge, and feed improvements back.
 ---
 
 # Mnemo Local Knowledge Base (CLI-First Workflow)
 
 Use the local `mnemo` CLI directly — no MCP server process or TCP port required. All Agents share one resident `mnemo daemon` model automatically.
 
-## 1. Search Before Answering
+## 1. Search & Filter Before Answering
 ```sh
-mnemo search "<query>" --limit 10 --include-global
+mnemo search "<query>" --limit 10 --offset 0 --include-global
+# Multi-tag / custom-attr / time range filtering (query is optional when filtering):
+mnemo search --tag 老婆 --tag 杭州 --after 2025-01-01 --before 2025-12-31
+mnemo search --attr location=杭州 --attr people=老婆 --limit 20
 mnemo get <id>
 ```
-Pass `--scope project:<name>` when working inside a specific project (`global` is default).
+Search results include `has_more` / `next_offset` for pagination and `related_preview` (1-hop graph clues).
 
 ## 2. Mandatory Post-Use Task (required_task)
 Every non-empty `search` / `get` response includes `agent_tasks.required_task`.
 Whenever you use, cite, or verify any retrieved item, you MUST rate it before finishing:
 ```sh
 mnemo feedback <id> --expected-version <v> helpful|misleading|outdated --comment "brief reason"
-# Or rate multiple items in one call:
 mnemo feedback-batch 1:2=helpful,3:1=outdated
 ```
 
 ## 3. Optional Flywheel Tasks (optional_tasks)
-After completing work, keep the knowledge base sharper (NEVER store secrets, keys, or personal IDs):
-- **Amend stale facts**: `mnemo update <id> --expected-version <v> --body "..." --summary "..."`
-- **Add caveats / notes**: `mnemo comment <id> --body "..."`
-- **Link relationships**: `mnemo link <from> <to> --kind contradicts|depends_on|refines|evidence|related`
-- **Create or ingest anything (PDF, scanned image OCR, DOCX, XLSX, code, SQLite, ZIP, audio/video, unknown binary)**:
-  `mnemo create --title "..." --body "..." --source "..."`
-  `mnemo ingest <file_or_dir> --tags "..."`
+After completing work, keep the knowledge base sharper (NEVER store secrets, keys, or personal IDs; duplicate tags & attrs are silently deduplicated):
+- **Tags (no vector reset)**: `mnemo tag add <id> tag1,tag2` / `mnemo tag remove <id> tag1` / `mnemo tag rename old new` / `mnemo tags`
+- **Preset & unlimited custom attributes**: `mnemo attr add <id> location=杭州 people=老婆 custom_k=val` / `mnemo attr remove <id> key`
+- **Amend stale facts**: `mnemo update <id> --expected-version <v> --body "..."`
+- **Add searchable comments**: `mnemo comment <id> --body "..."`
+- **Open relationships & dismiss bad auto-links**: `mnemo link <from> <to> --kind <any_kind> [--note "..."]` / `mnemo unlink <from> <to> --origin semantic`
+- **Create or ingest anything (PDF, image OCR/EXIF, Office, code, SQLite, archives, binary)**:
+  `mnemo create --title "..." --body "..." [--location ...] [--occurred-at ...] [--people ...] [--attr k=v]`
+  `mnemo ingest <file_or_dir> --tags "..." [--attr k=v]`
 
 ## 4. Daemon Control (Optional)
 ```sh
-mnemo daemon status
-mnemo daemon start
-mnemo daemon unload   # release model RAM while keeping daemon alive
-mnemo daemon stop     # stop cleanly with zero orphan processes
+mnemo daemon status | start | unload | stop | restart
 ```
 "#
 }

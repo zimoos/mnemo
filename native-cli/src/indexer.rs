@@ -1,7 +1,8 @@
 // 4-stage parallel indexing and edge-building pipeline:
 //   Stage 1: Snapshot pending active items + extracted attachment text (read lock only)
 //   Stage 2: Multi-sequence GPU batch embedding via shared Qwen weights
-//   Stage 3: Multi-core CPU parallel cosine edge discovery (rayon + simsimd NEON)
+//   Stage 3: Multi-core CPU parallel cosine edge discovery (rayon + simsimd NEON,
+//            default related threshold 0.62, respects `edge_dismissed` blacklist)
 //   Stage 4: Single short WAL write transaction with optimistic version verification
 use crate::{
     Compute,
@@ -16,8 +17,24 @@ use std::{
     path::Path,
 };
 
-const RELATED_THRESHOLD: f32 = 0.82;
-const DUPLICATE_THRESHOLD: f32 = 0.95;
+const DEFAULT_RELATED_THRESHOLD: f32 = 0.62;
+const DEFAULT_DUPLICATE_THRESHOLD: f32 = 0.95;
+
+pub fn related_threshold() -> f32 {
+    std::env::var("MNEMO_RELATED_THRESHOLD")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+        .unwrap_or(DEFAULT_RELATED_THRESHOLD)
+}
+
+pub fn duplicate_threshold() -> f32 {
+    std::env::var("MNEMO_DUPLICATE_THRESHOLD")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+        .unwrap_or(DEFAULT_DUPLICATE_THRESHOLD)
+}
 
 struct PendingItem {
     id: i64,
@@ -64,9 +81,8 @@ pub fn index_scope(
         return Ok(json!({"indexed": 0, "chunks": 0, "edges": 0}));
     }
 
-    // Flatten all chunks across pending items so one GPU batch call processes items in parallel.
     let mut flat_texts = Vec::new();
-    let mut owners: Vec<(usize, usize)> = Vec::new(); // (item_idx, chunk_idx)
+    let mut owners: Vec<(usize, usize)> = Vec::new();
     for (item_idx, item) in pending.iter().enumerate() {
         for (chunk_idx, text) in item.chunks.iter().enumerate() {
             flat_texts.push(text.clone());
@@ -108,48 +124,49 @@ pub fn index_scope(
         return Ok(json!({"indexed": 0, "chunks": 0, "edges": 0}));
     }
 
-    // Stage 3: Snapshot existing vectors & protected edges outside writer lock, then parallel edge discovery.
-    let (existing_vecs, protected_pairs) = snapshot_peers(db, scope)?;
+    // Stage 3: Snapshot existing vectors, protected pairs & dismissed blacklist outside writer lock.
+    let (existing_vecs, blocked_pairs) = snapshot_peers(db, scope)?;
     let batch_ids: HashSet<i64> = computed.iter().map(|c| c.id).collect();
     let existing_filtered: Vec<(i64, Vec<f32>)> = existing_vecs
         .into_iter()
         .filter(|(id, _)| !batch_ids.contains(id))
         .collect();
 
-    let new_edges: Vec<(i64, i64, &'static str)> = computed
+    let rel_th = related_threshold();
+    let dup_th = duplicate_threshold();
+
+    let new_edges: Vec<(i64, i64, &'static str, f64)> = computed
         .par_iter()
         .enumerate()
         .flat_map_iter(|(idx, item)| {
             let mut found = Vec::new();
-            // Compare against already-indexed peers in scope.
             for (peer_id, peer_vec) in &existing_filtered {
                 let score = model::cosine_normalized(&item.centroid, peer_vec);
-                if score >= RELATED_THRESHOLD {
+                if score >= rel_th {
                     let a = item.id.min(*peer_id);
                     let b = item.id.max(*peer_id);
-                    if !protected_pairs.contains(&(a, b)) {
-                        let kind = if score >= DUPLICATE_THRESHOLD {
+                    if !blocked_pairs.contains(&(a, b)) {
+                        let kind = if score >= dup_th {
                             "duplicate_candidate"
                         } else {
                             "related"
                         };
-                        found.push((a, b, kind));
+                        found.push((a, b, kind, score as f64));
                     }
                 }
             }
-            // Compare against later items in this same batch (each unordered pair evaluated once).
             for other in &computed[idx + 1..] {
                 let score = model::cosine_normalized(&item.centroid, &other.centroid);
-                if score >= RELATED_THRESHOLD {
+                if score >= rel_th {
                     let a = item.id.min(other.id);
                     let b = item.id.max(other.id);
-                    if !protected_pairs.contains(&(a, b)) {
-                        let kind = if score >= DUPLICATE_THRESHOLD {
+                    if !blocked_pairs.contains(&(a, b)) {
+                        let kind = if score >= dup_th {
                             "duplicate_candidate"
                         } else {
                             "related"
                         };
-                        found.push((a, b, kind));
+                        found.push((a, b, kind, score as f64));
                     }
                 }
             }
@@ -177,7 +194,6 @@ pub fn index_scope(
             params![SHA256, bytes, item.id, item.version, scope],
         )?;
         if inserted == 0 {
-            // Concurrent edit superseded this revision while inference ran.
             continue;
         }
         tx.execute("DELETE FROM chunk_embedding WHERE id=?", [item.id])?;
@@ -202,22 +218,24 @@ pub fn index_scope(
         indexed += 1;
     }
 
-    // Track peer presence to ensure edges only link active committed/existing peers.
     let existing_id_set: HashSet<i64> = existing_filtered.iter().map(|(id, _)| *id).collect();
-    for (a, b, kind) in new_edges {
+    for (a, b, kind, weight) in new_edges {
         let a_ok = committed_ids.contains(&a) || existing_id_set.contains(&a);
         let b_ok = committed_ids.contains(&b) || existing_id_set.contains(&b);
         if !(a_ok && b_ok) {
             continue;
         }
         edges_written += tx.execute(
-            "INSERT OR IGNORE INTO edge(a,b,kind,origin)
-             SELECT ?1,?2,?3,'semantic'
+            "INSERT OR IGNORE INTO edge(a,b,kind,origin,weight,note)
+             SELECT ?1,?2,?3,'semantic',?4,''
              WHERE NOT EXISTS(
                SELECT 1 FROM edge WHERE ((a=?1 AND b=?2) OR (a=?2 AND b=?1))
                AND (kind IN ('contradicts','related') OR origin='body')
+             )
+             AND NOT EXISTS(
+               SELECT 1 FROM edge_dismissed WHERE a=?1 AND b=?2
              )",
-            params![a, b, kind],
+            params![a, b, kind, weight],
         )?;
     }
     tx.commit()?;
@@ -232,7 +250,9 @@ pub fn index_scope(
 fn load_pending(db: &Connection, scope: &str, only: Option<&[i64]>) -> Result<Vec<PendingItem>> {
     let filter_ids: Option<HashSet<i64>> = only.map(|ids| ids.iter().copied().collect());
     let mut stmt = db.prepare(
-        "SELECT c.id, c.version, c.title, c.summary, c.body, c.tags,
+        "SELECT c.id, c.version, c.title, c.summary, c.body,
+                coalesce((SELECT group_concat(tag, ' ') FROM item_tag WHERE item_id=c.id), c.tags) AS all_tags,
+                coalesce((SELECT group_concat(key || ':' || value, ' ') FROM item_attr WHERE item_id=c.id), '') AS all_attrs,
                 coalesce((SELECT group_concat(
                             r.name || char(10) || CASE WHEN coalesce(rx.extracted_text,'') = c.body THEN '' ELSE coalesce(rx.extracted_text,'') END,
                             char(10)
@@ -255,18 +275,19 @@ fn load_pending(db: &Connection, scope: &str, only: Option<&[i64]>) -> Result<Ve
             r.get::<_, String>(4)?,
             r.get::<_, String>(5)?,
             r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, version, title, summary, body, tags, attach_text) = row?;
+        let (id, version, title, summary, body, tags, attrs, attach_text) = row?;
         if let Some(ref set) = filter_ids
             && !set.contains(&id)
         {
             continue;
         }
         let mut combined = String::new();
-        for part in [&title, &summary, &body, &tags, &attach_text] {
+        for part in [&title, &summary, &body, &tags, &attrs, &attach_text] {
             let t = part.trim();
             if !t.is_empty() {
                 if !combined.is_empty() {
@@ -306,18 +327,27 @@ fn snapshot_peers(db: &Connection, scope: &str) -> Result<PeerSnapshot> {
         })
         .collect();
 
+    let mut blocked = HashSet::new();
     let mut estmt = db.prepare(
         "SELECT e.a, e.b FROM edge e
          JOIN item x ON x.id=e.a JOIN item y ON y.id=e.b
          WHERE x.scope=?1 AND y.scope=?1
            AND (e.kind IN ('contradicts','related') OR e.origin='body')",
     )?;
-    let mut protected = HashSet::new();
     for pair in estmt.query_map([scope], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
         let (a, b) = pair?;
-        protected.insert((a.min(b), a.max(b)));
+        blocked.insert((a.min(b), a.max(b)));
     }
-    Ok((vecs, protected))
+    let mut dstmt = db.prepare(
+        "SELECT d.a, d.b FROM edge_dismissed d
+         JOIN item x ON x.id=d.a JOIN item y ON y.id=d.b
+         WHERE x.scope=?1 AND y.scope=?1",
+    )?;
+    for pair in dstmt.query_map([scope], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+        let (a, b) = pair?;
+        blocked.insert((a.min(b), a.max(b)));
+    }
+    Ok((vecs, blocked))
 }
 
 /// Fast multi-core SIMD semantic search across chunk embeddings (taking best chunk per item).

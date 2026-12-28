@@ -123,6 +123,28 @@ private func extractPDF(_ url: URL, typeDesc: String) -> ExtractOutput {
     )
 }
 
+private func normalizeExifDate(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let parts = trimmed.split(separator: " ", maxSplits: 1)
+    guard let datePart = parts.first else { return trimmed }
+    let isoDate = datePart.replacingOccurrences(of: ":", with: "-")
+    if parts.count == 2 {
+        return "\(isoDate) \(parts[1])"
+    }
+    return isoDate
+}
+
+private func countFaces(_ cgImage: CGImage) -> Int {
+    let request = VNDetectFaceRectanglesRequest()
+    let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+    do {
+        try handler.perform([request])
+    } catch {
+        return 0
+    }
+    return request.results?.count ?? 0
+}
+
 private func extractImage(_ url: URL, mediaType: String, typeDesc: String) -> ExtractOutput {
     var meta: [String: String] = [:]
     var cgImage: CGImage?
@@ -135,6 +157,30 @@ private func extractImage(_ url: URL, mediaType: String, typeDesc: String) -> Ex
             if let h = props[kCGImagePropertyPixelHeight] as? Int {
                 meta["height"] = String(h)
             }
+            if let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] {
+                if let dt = exif[kCGImagePropertyExifDateTimeOriginal] as? String, !dt.isEmpty {
+                    meta["taken_at"] = normalizeExifDate(dt)
+                } else if let dt = exif[kCGImagePropertyExifDateTimeDigitized] as? String, !dt.isEmpty {
+                    meta["taken_at"] = normalizeExifDate(dt)
+                }
+            }
+            if meta["taken_at"] == nil,
+               let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any],
+               let dt = tiff[kCGImagePropertyTIFFDateTime] as? String, !dt.isEmpty {
+                meta["taken_at"] = normalizeExifDate(dt)
+            }
+            if let gps = props[kCGImagePropertyGPSDictionary] as? [CFString: Any] {
+                if let lat = gps[kCGImagePropertyGPSLatitude] as? Double {
+                    let ref = (gps[kCGImagePropertyGPSLatitudeRef] as? String)?.uppercased() ?? "N"
+                    let signedLat = ref == "S" ? -abs(lat) : abs(lat)
+                    meta["gps_lat"] = String(format: "%.6f", signedLat)
+                }
+                if let lon = gps[kCGImagePropertyGPSLongitude] as? Double {
+                    let ref = (gps[kCGImagePropertyGPSLongitudeRef] as? String)?.uppercased() ?? "E"
+                    let signedLon = ref == "W" ? -abs(lon) : abs(lon)
+                    meta["gps_lon"] = String(format: "%.6f", signedLon)
+                }
+            }
         }
     }
     if cgImage == nil, let nsImg = NSImage(contentsOf: url) {
@@ -142,6 +188,9 @@ private func extractImage(_ url: URL, mediaType: String, typeDesc: String) -> Ex
         cgImage = nsImg.cgImage(forProposedRect: &rect, context: nil, hints: nil)
     }
     let text = cgImage.map { ocrCGImage($0) } ?? ""
+    if let cg = cgImage {
+        meta["face_count"] = String(countFaces(cg))
+    }
     return ExtractOutput(
         media_type: mediaType,
         uttype_description: typeDesc,
