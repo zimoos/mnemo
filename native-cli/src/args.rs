@@ -1,4 +1,4 @@
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -32,6 +32,25 @@ pub struct Cli {
     pub cmd: Command,
 }
 
+#[derive(Args, Default, Clone)]
+pub struct PresetMeta {
+    /// Optional location attribute (e.g. "杭州").
+    #[arg(long)]
+    pub location: Option<String>,
+    /// Optional occurrence / capture time (YYYY-MM-DD, RFC3339, or Unix seconds).
+    #[arg(long)]
+    pub occurred_at: Option<String>,
+    /// Optional people mentioned/depicted (repeatable or comma-separated, silently deduped).
+    #[arg(long)]
+    pub people: Vec<String>,
+    /// Optional topic(s) (repeatable or comma-separated, silently deduped).
+    #[arg(long)]
+    pub topic: Vec<String>,
+    /// Unlimited custom attributes in `key=value` form (repeatable, silently deduped).
+    #[arg(long)]
+    pub attr: Vec<String>,
+}
+
 #[derive(Args, Default)]
 pub struct Fields {
     /// MCP owns stdin and supplies the body literally, including a single dash.
@@ -55,28 +74,78 @@ pub struct Fields {
     pub attach: Vec<i64>,
     #[arg(long)]
     pub clear_files: bool,
-}
-
-#[derive(Clone, Copy, ValueEnum, serde::Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-#[value(rename_all = "snake_case")]
-pub enum Relation {
-    Related,
-    Contradicts,
-    DependsOn,
-    Refines,
-    DerivedFrom,
-    AlternativeTo,
-    ExampleOf,
-    Evidence,
+    #[command(flatten)]
+    pub meta: PresetMeta,
 }
 
 #[derive(Args)]
 pub struct Link {
     pub from: i64,
     pub to: i64,
-    #[arg(long, value_enum, default_value = "related")]
-    pub kind: Relation,
+    /// Open relationship kind (e.g. related, contradicts, depends_on, refines, depicts, located_at, or any custom name).
+    #[arg(long, default_value = "related")]
+    pub kind: String,
+    /// Relationship strength / confidence weight.
+    #[arg(long, default_value_t = 1.0)]
+    pub weight: f64,
+    /// Optional explanation or context note for this edge.
+    #[arg(long, default_value = "")]
+    pub note: String,
+}
+
+#[derive(Args)]
+pub struct Unlink {
+    pub from: i64,
+    pub to: i64,
+    /// Specific relationship kind to remove (optional when --origin is semantic or all).
+    #[arg(long)]
+    pub kind: Option<String>,
+    /// Edge origin to remove: manual, semantic (also dismisses auto-relink), or all.
+    #[arg(long, default_value = "manual", value_parser = ["manual", "semantic", "all"])]
+    pub origin: String,
+}
+
+#[derive(Subcommand)]
+pub enum TagCommand {
+    /// Add one or more tags (comma-separated, silently deduplicated; does not bump version or reset vectors).
+    Add {
+        id: i64,
+        tags: String,
+        #[arg(long, default_value = "manual", value_parser = ["manual", "ai", "auto"])]
+        origin: String,
+    },
+    /// Remove one or more tags (comma-separated, case-insensitive).
+    Remove { id: i64, tags: String },
+    /// Rename a tag across all items in the current scope (merges silently if target already exists).
+    Rename { old_tag: String, new_tag: String },
+}
+
+#[derive(Subcommand)]
+pub enum AttrCommand {
+    /// Add one or more `key=value` attributes (unlimited, silently deduplicated; does not reset vectors).
+    Add {
+        id: i64,
+        #[arg(required = true)]
+        pairs: Vec<String>,
+        #[arg(long, default_value = "manual", value_parser = ["manual", "ai", "auto"])]
+        origin: String,
+    },
+    /// Replace all values for a single attribute key (silently deduplicated).
+    Set {
+        id: i64,
+        key: String,
+        #[arg(required = true)]
+        values: Vec<String>,
+        #[arg(long, default_value = "manual", value_parser = ["manual", "ai", "auto"])]
+        origin: String,
+    },
+    /// Remove an attribute key (or a single value when --value is passed).
+    Remove {
+        id: i64,
+        key: String,
+        #[arg(long)]
+        value: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -139,6 +208,25 @@ pub enum Command {
     /// Control the single global resident compute & parallel indexing daemon.
     #[command(subcommand)]
     Daemon(DaemonCommand),
+    /// Manage first-class item tags (add, remove, rename without resetting embeddings).
+    #[command(subcommand)]
+    Tag(TagCommand),
+    /// List all tags and active item counts in the current scope.
+    Tags {
+        #[arg(long)]
+        prefix: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
+    /// Manage unlimited preset and custom key-value attributes (silently deduplicated).
+    #[command(subcommand)]
+    Attr(AttrCommand),
+    /// Inspect all structured attributes of an item.
+    Attrs {
+        id: i64,
+    },
     /// Print ready-to-use CLI-first Agent instructions (SKILL.md format).
     Skill,
     /// Print minimal zero-config MCP JSON snippet.
@@ -146,7 +234,7 @@ pub enum Command {
         #[arg(long)]
         bin: Option<String>,
     },
-    /// Ingest any file or directory (PDF, image OCR, Office, code, SQLite, archives, arbitrary binary).
+    /// Ingest any file or directory (PDF, image OCR/EXIF, Office, code, SQLite, archives, arbitrary binary).
     Ingest {
         path: PathBuf,
         #[arg(long)]
@@ -160,6 +248,8 @@ pub enum Command {
         /// Walk subdirectories recursively (default true for directories).
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         recursive: bool,
+        #[command(flatten)]
+        meta: PresetMeta,
     },
     /// List possible duplicates, recorded conflicts and negative feedback.
     Review,
@@ -170,7 +260,7 @@ pub enum Command {
         #[arg(long)]
         offline: bool,
     },
-    /// Add a comment or caveat to a knowledge item version.
+    /// Add a comment or caveat to a knowledge item version (indexed for search).
     Comment {
         id: i64,
         #[arg(long)]
@@ -220,9 +310,22 @@ pub enum Command {
         limit: usize,
         #[arg(long, default_value_t = 0)]
         offset: usize,
+        #[arg(long)]
+        include_global: bool,
+        #[arg(long)]
+        tag: Vec<String>,
+        #[arg(long)]
+        attr: Vec<String>,
+        #[arg(long, value_parser = ["fact", "procedure", "hypothesis", "decision"])]
+        claim_type: Option<String>,
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long)]
+        before: Option<String>,
     },
     Search {
-        query: String,
+        /// Optional free-text query (may be omitted when using --tag/--attr/--after/--before filters).
+        query: Option<String>,
         #[arg(long, default_value = "hybrid", value_parser = ["fts", "hybrid", "vector"])]
         mode: String,
         /// Maximum items to return (0 = unlimited).
@@ -233,10 +336,23 @@ pub enum Command {
         /// Also search the `global` scope when querying inside a project/session scope.
         #[arg(long)]
         include_global: bool,
+        /// Exact tag filter(s) (repeatable or comma-separated, AND intersection).
         #[arg(long)]
-        tag: Option<String>,
+        tag: Vec<String>,
+        /// Exact custom attribute filter(s) in `key=value` form (repeatable, AND intersection).
+        #[arg(long)]
+        attr: Vec<String>,
         #[arg(long, value_parser = ["fact", "procedure", "hypothesis", "decision"])]
         claim_type: Option<String>,
+        /// Filter items occurring/created on or after this date/timestamp.
+        #[arg(long)]
+        after: Option<String>,
+        /// Filter items occurring/created on or before this date/timestamp.
+        #[arg(long)]
+        before: Option<String>,
+        /// Number of 1-hop related neighbor clues attached per hit (0 = omit).
+        #[arg(long, default_value_t = 5)]
+        related_limit: usize,
     },
     Archive {
         id: i64,
@@ -271,9 +387,17 @@ pub enum Command {
         id: i64,
     },
     Link(Link),
-    Unlink(Link),
+    Unlink(Unlink),
     Related {
         id: i64,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long, value_parser = ["manual", "body", "semantic"])]
+        origin: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
     },
     Events {
         #[arg(long, default_value_t = 100)]
@@ -298,6 +422,8 @@ impl Command {
                 | Command::Get { .. }
                 | Command::History { .. }
                 | Command::List { .. }
+                | Command::Tags { .. }
+                | Command::Attrs { .. }
                 | Command::Review
                 | Command::File { .. }
                 | Command::Files { .. }
@@ -311,6 +437,14 @@ impl Command {
         use Command::*;
         let (op, id) = match self {
             Daemon(_) => ("daemon", None),
+            Tag(TagCommand::Add { id, .. }) => ("tag_add", Some(*id)),
+            Tag(TagCommand::Remove { id, .. }) => ("tag_remove", Some(*id)),
+            Tag(TagCommand::Rename { .. }) => ("tag_rename", None),
+            Tags { .. } => ("tags", None),
+            Attr(AttrCommand::Add { id, .. }) => ("attr_add", Some(*id)),
+            Attr(AttrCommand::Set { id, .. }) => ("attr_set", Some(*id)),
+            Attr(AttrCommand::Remove { id, .. }) => ("attr_remove", Some(*id)),
+            Attrs { id } => ("attrs", Some(*id)),
             Skill => ("skill", None),
             McpConfig { .. } => ("mcp_config", None),
             Ingest { .. } => ("ingest", None),
@@ -338,18 +472,9 @@ impl Command {
             Files { .. } => ("files", None),
             RenameFile { id, .. } => ("rename_file", Some(*id)),
             RemoveFile { id } => ("remove_file", Some(*id)),
-            Link(l) | Unlink(l) => {
-                return (
-                    if matches!(self, Link(_)) {
-                        "link"
-                    } else {
-                        "unlink"
-                    },
-                    Some(l.from),
-                    Some(l.to),
-                );
-            }
-            Related { id } => ("related", Some(*id)),
+            Link(l) => return ("link", Some(l.from), Some(l.to)),
+            Unlink(u) => return ("unlink", Some(u.from), Some(u.to)),
+            Related { id, .. } => ("related", Some(*id)),
             Events { .. } => ("events", None),
         };
         (op, id, None)

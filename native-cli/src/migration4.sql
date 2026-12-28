@@ -1,0 +1,35 @@
+CREATE TABLE IF NOT EXISTS item_tag(
+  item_id INTEGER NOT NULL REFERENCES item(id) ON DELETE CASCADE,
+  tag TEXT NOT NULL COLLATE NOCASE,
+  origin TEXT NOT NULL DEFAULT 'manual',
+  actor TEXT NOT NULL DEFAULT 'local',
+  created INTEGER NOT NULL DEFAULT(unixepoch()),
+  PRIMARY KEY(item_id, tag)
+);
+CREATE INDEX IF NOT EXISTS item_tag_by_tag ON item_tag(tag COLLATE NOCASE, item_id);
+
+CREATE TABLE IF NOT EXISTS item_attr(
+  item_id INTEGER NOT NULL REFERENCES item(id) ON DELETE CASCADE,
+  key TEXT NOT NULL COLLATE NOCASE,
+  value TEXT NOT NULL COLLATE NOCASE,
+  origin TEXT NOT NULL DEFAULT 'manual',
+  actor TEXT NOT NULL DEFAULT 'local',
+  created INTEGER NOT NULL DEFAULT(unixepoch()),
+  PRIMARY KEY(item_id, key, value)
+);
+CREATE INDEX IF NOT EXISTS item_attr_by_kv ON item_attr(key COLLATE NOCASE, value COLLATE NOCASE, item_id);
+
+ALTER TABLE edge ADD COLUMN weight REAL NOT NULL DEFAULT 1.0;
+ALTER TABLE edge ADD COLUMN note TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS edge_dismissed(
+  a INTEGER NOT NULL REFERENCES item(id) ON DELETE CASCADE,
+  b INTEGER NOT NULL REFERENCES item(id) ON DELETE CASCADE,
+  created INTEGER NOT NULL DEFAULT(unixepoch()),
+  CHECK(a < b),
+  PRIMARY KEY(a, b)
+);
+
+ALTER TABLE item ADD COLUMN occurred_at INTEGER;
+
+PRAGMA user_version=4;

@@ -11,8 +11,8 @@ mod retrieval;
 mod vault;
 
 use anyhow::{Result, bail, ensure};
-use args::{Cli, Command, Fields};
-use clap::{Parser, ValueEnum};
+use args::{AttrCommand, Cli, Command, Fields, PresetMeta, TagCommand};
+use clap::Parser;
 use daemon::Compute;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::ValueRef};
 use serde_json::{Value, json};
@@ -70,7 +70,7 @@ pub fn open_db(root: &Path) -> Result<Connection> {
 
 fn migrate_db(db: &mut Connection) -> Result<()> {
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version == 3 {
+    if version == 4 {
         return Ok(());
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -84,7 +84,11 @@ fn migrate_db(db: &mut Connection) -> Result<()> {
     if v < 3 {
         tx.execute_batch(include_str!("migration3.sql"))?;
     }
-    if v > 3 {
+    if v < 4 {
+        tx.execute_batch(include_str!("migration4.sql"))?;
+        knowledge::backfill_v4_tags(&tx)?;
+    }
+    if v > 4 {
         bail!("unsupported_schema");
     }
     tx.commit()?;
@@ -115,20 +119,28 @@ fn execute_read(session: &Compute, db: &Connection, root: &Path, c: &Cli) -> Res
             offset,
             include_global,
             tag,
+            attr,
             claim_type,
+            after,
+            before,
+            related_limit,
         } => retrieval::search(
             session,
             db,
             root,
             &retrieval::SearchOptions {
                 scope: s,
-                query,
+                query: query.as_deref(),
                 mode,
                 limit: *limit,
                 offset: *offset,
                 include_global: *include_global,
-                tag: tag.as_deref(),
+                tags: tag,
+                attrs: attr,
                 claim_type: claim_type.as_deref(),
+                after: after.as_deref(),
+                before: before.as_deref(),
+                related_limit: *related_limit,
             },
         ),
         Get { id, version } => knowledge::get(db, s, *id, *version),
@@ -142,16 +154,76 @@ fn execute_read(session: &Compute, db: &Connection, root: &Path, c: &Cli) -> Res
             archived,
             limit,
             offset,
+            include_global,
+            tag,
+            attr,
+            claim_type,
+            after,
+            before,
         } => {
+            let mut scopes: Vec<&str> = vec![s];
+            if *include_global && s != "global" {
+                scopes.push("global");
+            }
+            let parsed_tags = knowledge::parse_tags_dedup(tag);
+            let parsed_attrs = knowledge::parse_attrs_dedup(attr)?;
+            let after_ts = after
+                .as_deref()
+                .map(|x| knowledge::parse_timestamp(x, false))
+                .transpose()?;
+            let before_ts = before
+                .as_deref()
+                .map(|x| knowledge::parse_timestamp(x, true))
+                .transpose()?;
+            let has_filters = !parsed_tags.is_empty()
+                || !parsed_attrs.is_empty()
+                || claim_type.is_some()
+                || after_ts.is_some()
+                || before_ts.is_some();
+
             let lim = if *limit == 0 { -1 } else { *limit as i64 };
-            rows(
-                db,
-                "SELECT id,title,summary,kind,tags,version,state FROM current_item
-                 WHERE scope=? AND (? OR state='active')
-                 ORDER BY id DESC LIMIT ? OFFSET ?",
-                params![s, archived, lim, *offset as i64],
-            )
+            let scope_json = serde_json::to_string(&scopes)?;
+            if !has_filters {
+                rows(
+                    db,
+                    "SELECT c.id, c.scope, c.title, c.summary, c.kind, c.tags, c.version, c.state, i.occurred_at
+                     FROM current_item c JOIN item i ON i.id=c.id
+                     WHERE c.scope IN (SELECT value FROM json_each(?1))
+                       AND (?2 OR c.state='active')
+                     ORDER BY c.id DESC LIMIT ?3 OFFSET ?4",
+                    params![scope_json, archived, lim, *offset as i64],
+                )
+            } else {
+                let allow = retrieval::filter_matching_ids(
+                    db,
+                    &scopes,
+                    &retrieval::ItemFilter {
+                        include_archived: *archived,
+                        tags: &parsed_tags,
+                        attrs: &parsed_attrs,
+                        claim_type: claim_type.as_deref(),
+                        after_ts,
+                        before_ts,
+                    },
+                )?;
+                let ids_json = serde_json::to_string(&allow.into_iter().collect::<Vec<_>>())?;
+                rows(
+                    db,
+                    "SELECT c.id, c.scope, c.title, c.summary, c.kind, c.tags, c.version, c.state, i.occurred_at
+                     FROM current_item c JOIN item i ON i.id=c.id
+                     WHERE c.id IN (SELECT value FROM json_each(?1))
+                     ORDER BY coalesce(i.occurred_at, i.created) DESC, c.id DESC
+                     LIMIT ?2 OFFSET ?3",
+                    params![ids_json, lim, *offset as i64],
+                )
+            }
         }
+        Tags {
+            prefix,
+            limit,
+            offset,
+        } => knowledge::list_tags(db, s, prefix.as_deref(), *limit, *offset),
+        Attrs { id } => knowledge::get_attrs_detail(db, s, *id),
         Review => rows(
             db,
             "SELECT a,b,e.kind AS reason FROM edge e
@@ -177,14 +249,36 @@ fn execute_read(session: &Compute, db: &Connection, root: &Path, c: &Cli) -> Res
                 params![s, query.as_deref().unwrap_or(""), lim],
             )
         }
-        Related { id } => rows(
-            db,
-            "SELECT a,b,kind,origin FROM edge
-             JOIN item x ON x.id=a JOIN item y ON y.id=b
-             WHERE x.scope=?1 AND y.scope=?1 AND (a=?2 OR b=?2)
-             ORDER BY a,b,kind",
-            params![s, id],
-        ),
+        Related {
+            id,
+            kind,
+            origin,
+            limit,
+            offset,
+        } => {
+            let norm_kind = kind
+                .as_deref()
+                .map(knowledge::normalize_relation_kind)
+                .transpose()?;
+            let lim = if *limit == 0 { -1 } else { *limit as i64 };
+            rows(
+                db,
+                "SELECT e.a, e.b, e.kind, e.origin, e.weight, e.note,
+                        CASE WHEN e.a=?2 THEN e.b ELSE e.a END AS peer_id,
+                        p.title AS peer_title, p.state AS peer_state
+                 FROM edge e
+                 JOIN item x ON x.id=e.a
+                 JOIN item y ON y.id=e.b
+                 JOIN current_item p ON p.id=CASE WHEN e.a=?2 THEN e.b ELSE e.a END
+                 WHERE x.scope=?1 AND y.scope=?1 AND (e.a=?2 OR e.b=?2)
+                   AND (?3 IS NULL OR e.kind=?3)
+                   AND (?4 IS NULL OR e.origin=?4)
+                 ORDER BY CASE e.origin WHEN 'manual' THEN 0 WHEN 'body' THEN 1 ELSE 2 END,
+                          e.weight DESC, e.a, e.b, e.kind
+                 LIMIT ?5 OFFSET ?6",
+                params![s, id, norm_kind, origin, lim, *offset as i64],
+            )
+        }
         Events { limit } => {
             let lim = if *limit == 0 { -1 } else { *limit as i64 };
             rows(
@@ -207,6 +301,34 @@ struct IngestOpts<'a> {
     summary_override: Option<&'a str>,
     tags_override: Option<&'a str>,
     recursive: bool,
+    meta: &'a PresetMeta,
+}
+
+fn auto_attrs_from_extract(meta: &Value) -> (Vec<(String, String)>, Option<i64>) {
+    let mut pairs = Vec::new();
+    let mut occurred_ts = None;
+    if let Some(obj) = meta.as_object() {
+        for key in [
+            "taken_at",
+            "gps_lat",
+            "gps_lon",
+            "face_count",
+            "duration_secs",
+        ] {
+            if let Some(val) = obj.get(key).and_then(|v| v.as_str())
+                && !val.trim().is_empty()
+            {
+                let v = val.trim().to_owned();
+                if key == "taken_at"
+                    && let Ok(ts) = knowledge::parse_timestamp(&v, false)
+                {
+                    occurred_ts = Some(ts);
+                }
+                pairs.push((key.to_owned(), v));
+            }
+        }
+    }
+    (pairs, occurred_ts)
 }
 
 fn execute_ingest(
@@ -223,6 +345,7 @@ fn execute_ingest(
         summary_override,
         tags_override,
         recursive,
+        meta,
     } = *opts;
     let paths = files::collect_ingest_paths(root, target, recursive)?;
     ensure!(!paths.is_empty(), "not_found");
@@ -241,7 +364,9 @@ fn execute_ingest(
 
     for p in paths {
         let import = files::prepare_with_dedup(db, root, &p, reference)?;
-        let (file_name, src_path, media_type, extracted_text) = files::import_meta(&import);
+        let (file_name, src_path, media_type, extracted_text, extract_meta) =
+            files::import_meta(&import);
+        let (auto_attrs, auto_occurred_ts) = auto_attrs_from_extract(&extract_meta);
         let default_title = if single {
             title_override
                 .map(str::to_owned)
@@ -258,7 +383,6 @@ fn execute_ingest(
         let added = files::add_or_reuse(&tx, root, &c.scope, import)?;
         let res_id = added["id"].as_i64().unwrap();
 
-        // Check if this canonical source path already maps to an existing item in this scope.
         let existing: Option<(i64, i64, String)> = tx
             .query_row(
                 "SELECT id, version, title FROM current_item WHERE scope=? AND source=? ORDER BY id DESC LIMIT 1",
@@ -284,8 +408,20 @@ fn execute_ingest(
                 source: Some(src_path.clone()),
                 attach: vec![res_id],
                 clear_files: false,
+                meta: meta.clone(),
             };
-            let res = knowledge::save(session, &tx, &c.scope, Some((id, ver)), &fields)?;
+            let res = knowledge::save(session, &tx, &c.scope, &c.actor, Some((id, ver)), &fields)?;
+            if !auto_attrs.is_empty() {
+                let _ = knowledge::insert_attrs_silent(&tx, id, &auto_attrs, "auto", &c.actor)?;
+            }
+            if meta.occurred_at.is_none()
+                && let Some(ts) = auto_occurred_ts
+            {
+                let _ = tx.execute(
+                    "UPDATE item SET occurred_at=coalesce(occurred_at, ?) WHERE id=?",
+                    params![ts, id],
+                );
+            }
             if res["changed"] == false {
                 unchanged += 1;
                 (id, ver, "unchanged")
@@ -295,7 +431,6 @@ fn execute_ingest(
                 (id, res["version"].as_i64().unwrap_or(ver + 1), "updated")
             }
         } else {
-            // Avoid duplicate title collisions across distinct paths.
             let mut candidate_title = default_title;
             let exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM current_item WHERE scope=? AND title=?)",
@@ -317,9 +452,25 @@ fn execute_ingest(
                 source: Some(src_path.clone()),
                 attach: vec![res_id],
                 clear_files: false,
+                meta: meta.clone(),
             };
-            let res = knowledge::save(session, &tx, &c.scope, None, &fields)?;
+            let res = knowledge::save(session, &tx, &c.scope, &c.actor, None, &fields)?;
             let id = res["id"].as_i64().unwrap();
+            if !auto_attrs.is_empty() {
+                let added_auto =
+                    knowledge::insert_attrs_silent(&tx, id, &auto_attrs, "auto", &c.actor)?;
+                if added_auto > 0 {
+                    knowledge::index(session, &tx, id)?;
+                }
+            }
+            if meta.occurred_at.is_none()
+                && let Some(ts) = auto_occurred_ts
+            {
+                let _ = tx.execute(
+                    "UPDATE item SET occurred_at=coalesce(occurred_at, ?) WHERE id=?",
+                    params![ts, id],
+                );
+            }
             ingested += 1;
             touched_ids.push(id);
             (id, res["version"].as_i64().unwrap_or(1), "ingested")
@@ -377,14 +528,40 @@ fn execute_write(
     use Command::*;
     let s = &c.scope;
     match &c.cmd {
-        Create(f) => knowledge::save(session, db, s, None, f),
+        Create(f) => knowledge::save(session, db, s, &c.actor, None, f),
         Update {
             id,
             expected_version,
             fields,
-        } => knowledge::save(session, db, s, Some((*id, *expected_version)), fields),
+        } => knowledge::save(
+            session,
+            db,
+            s,
+            &c.actor,
+            Some((*id, *expected_version)),
+            fields,
+        ),
+        Tag(TagCommand::Add { id, tags, origin }) => {
+            knowledge::tag_add(session, db, s, &c.actor, *id, tags, origin)
+        }
+        Tag(TagCommand::Remove { id, tags }) => knowledge::tag_remove(session, db, s, *id, tags),
+        Tag(TagCommand::Rename { old_tag, new_tag }) => {
+            knowledge::tag_rename(session, db, s, old_tag, new_tag)
+        }
+        Attr(AttrCommand::Add { id, pairs, origin }) => {
+            knowledge::attr_add(session, db, s, &c.actor, *id, pairs, origin)
+        }
+        Attr(AttrCommand::Set {
+            id,
+            key,
+            values,
+            origin,
+        }) => knowledge::attr_set(session, db, (s, &c.actor), *id, key, values, origin),
+        Attr(AttrCommand::Remove { id, key, value }) => {
+            knowledge::attr_remove(session, db, s, *id, key, value.as_deref())
+        }
         Comment { id, body, version } => {
-            knowledge::add_comment(db, s, &c.actor, *id, *version, body)
+            knowledge::add_comment(session, db, s, &c.actor, *id, *version, body)
         }
         Feedback {
             id,
@@ -392,9 +569,9 @@ fn execute_write(
             rating,
             comment,
         } => knowledge::save_feedback(
+            session,
             db,
-            s,
-            &c.actor,
+            (s, &c.actor),
             *id,
             *expected_version,
             rating,
@@ -405,9 +582,9 @@ fn execute_write(
             let mut results = Vec::new();
             for (id, ver, rating) in pairs {
                 let r = knowledge::save_feedback(
+                    session,
                     db,
-                    s,
-                    &c.actor,
+                    (s, &c.actor),
                     id,
                     ver,
                     &rating,
@@ -451,40 +628,144 @@ fn execute_write(
         AddFile { .. } => files::add(db, root, s, import.expect("prepared file")),
         RenameFile { id, name } => files::rename(session, db, s, *id, name),
         RemoveFile { id } => files::remove(db, s, *id),
-        Link(l) | Unlink(l) => {
-            let kind = l.kind.to_possible_value().unwrap();
-            let k = kind.get_name();
+        Link(l) => {
+            let k = knowledge::normalize_relation_kind(&l.kind)?;
             ensure!(l.from != l.to, "self_link");
+            ensure!(l.weight.is_finite() && l.weight >= 0.0, "invalid_input");
             let n: i64 = db.query_row(
                 "SELECT count(*) FROM item WHERE scope=? AND id IN (?,?)",
                 params![s, l.from, l.to],
                 |r| r.get(0),
             )?;
             ensure!(n == 2, "not_found");
-            let (a, b) = if matches!(k, "related" | "contradicts") && l.from > l.to {
+            let (a, b) = if matches!(
+                k.as_str(),
+                "related" | "contradicts" | "duplicate_candidate"
+            ) && l.from > l.to
+            {
                 (l.to, l.from)
             } else {
                 (l.from, l.to)
             };
-            let sql = if matches!(c.cmd, Link(_)) {
-                if matches!(k, "related" | "contradicts") {
+            // Explicit manual link clears any prior auto-edge dismissal for this pair.
+            db.execute(
+                "DELETE FROM edge_dismissed WHERE a=? AND b=?",
+                params![l.from.min(l.to), l.from.max(l.to)],
+            )?;
+            if matches!(k.as_str(), "related" | "contradicts") {
+                db.execute(
+                    "DELETE FROM edge WHERE a=? AND b=? AND origin='semantic'",
+                    params![a, b],
+                )?;
+            }
+            let existing: Option<(f64, String)> = db
+                .query_row(
+                    "SELECT weight, note FROM edge WHERE a=? AND b=? AND kind=? AND origin='manual'",
+                    params![a, b, k],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let note = l.note.trim();
+            let changed = match existing {
+                Some((w, n)) if (w - l.weight).abs() < 1e-9 && n == note => false,
+                Some(_) => {
                     db.execute(
-                        "DELETE FROM edge WHERE a=? AND b=? AND origin='semantic'",
-                        params![a, b],
+                        "UPDATE edge SET weight=?, note=? WHERE a=? AND b=? AND kind=? AND origin='manual'",
+                        params![l.weight, note, a, b, k],
+                    )?;
+                    true
+                }
+                None => {
+                    db.execute(
+                        "INSERT INTO edge(a,b,kind,origin,weight,note) VALUES(?,?,?,'manual',?,?)",
+                        params![a, b, k, l.weight, note],
+                    )?;
+                    true
+                }
+            };
+            Ok(json!({"changed": changed, "a": a, "b": b, "kind": k, "weight": l.weight}))
+        }
+        Unlink(u) => {
+            ensure!(u.from != u.to, "self_link");
+            let n: i64 = db.query_row(
+                "SELECT count(*) FROM item WHERE scope=? AND id IN (?,?)",
+                params![s, u.from, u.to],
+                |r| r.get(0),
+            )?;
+            ensure!(n == 2, "not_found");
+            let lo = u.from.min(u.to);
+            let hi = u.from.max(u.to);
+            let norm_kind = u
+                .kind
+                .as_deref()
+                .map(knowledge::normalize_relation_kind)
+                .transpose()?;
+            let mut removed = 0usize;
+            let mut dismissed = false;
+
+            match u.origin.as_str() {
+                "manual" => {
+                    let k = norm_kind.unwrap_or_else(|| "related".into());
+                    let (a, b) = if matches!(k.as_str(), "related" | "contradicts") {
+                        (lo, hi)
+                    } else {
+                        (u.from, u.to)
+                    };
+                    removed += db.execute(
+                        "DELETE FROM edge WHERE a=? AND b=? AND kind=? AND origin='manual'",
+                        params![a, b, k],
                     )?;
                 }
-                "INSERT OR IGNORE INTO edge VALUES(?,?,?,'manual')"
-            } else {
-                "DELETE FROM edge WHERE a=? AND b=? AND kind=? AND origin='manual'"
-            };
-            Ok(json!({"changed": db.execute(sql, params![a, b, k])? == 1}))
+                "semantic" => {
+                    if let Some(ref k) = norm_kind {
+                        removed += db.execute(
+                            "DELETE FROM edge WHERE a=? AND b=? AND kind=? AND origin='semantic'",
+                            params![lo, hi, k],
+                        )?;
+                    } else {
+                        removed += db.execute(
+                            "DELETE FROM edge WHERE a=? AND b=? AND origin='semantic'",
+                            params![lo, hi],
+                        )?;
+                    }
+                    // Blacklist pair so background re-indexing will never auto-relink it.
+                    db.execute(
+                        "INSERT OR IGNORE INTO edge_dismissed(a,b) VALUES(?,?)",
+                        params![lo, hi],
+                    )?;
+                    dismissed = true;
+                }
+                "all" => {
+                    if let Some(ref k) = norm_kind {
+                        removed += db.execute(
+                            "DELETE FROM edge WHERE ((a=?1 AND b=?2) OR (a=?2 AND b=?1)) AND kind=?3",
+                            params![u.from, u.to, k],
+                        )?;
+                    } else {
+                        removed += db.execute(
+                            "DELETE FROM edge WHERE (a=?1 AND b=?2) OR (a=?2 AND b=?1)",
+                            params![u.from, u.to],
+                        )?;
+                    }
+                    db.execute(
+                        "INSERT OR IGNORE INTO edge_dismissed(a,b) VALUES(?,?)",
+                        params![lo, hi],
+                    )?;
+                    dismissed = true;
+                }
+                _ => bail!("invalid_input"),
+            }
+            Ok(json!({
+                "changed": removed > 0 || dismissed,
+                "removed": removed,
+                "dismissed": dismissed
+            }))
         }
         _ => unreachable!("handled before execute_write"),
     }
 }
 
 pub fn run(mut c: Cli, session: &Compute) -> Result<Value> {
-    // Pure utility commands don't touch a knowledge DB.
     match &c.cmd {
         Command::Daemon(action) => return daemon::handle_command(action),
         Command::Skill => return Ok(json!({"skill": flywheel::skill_instructions()})),
@@ -513,7 +794,6 @@ pub fn run(mut c: Cli, session: &Compute) -> Result<Value> {
         return Err(e);
     }
 
-    // Read stdin body before taking any write transaction.
     if let Command::Create(f) | Command::Update { fields: f, .. } = &mut c.cmd
         && !f.literal_body
         && f.body.as_deref() == Some("-")
@@ -521,7 +801,6 @@ pub fn run(mut c: Cli, session: &Compute) -> Result<Value> {
         f.body = Some(std::io::read_to_string(std::io::stdin().lock())?);
     }
 
-    // Special paths that handle their own external I/O or multi-file commits.
     match &c.cmd {
         Command::Model(args::ModelCommand::Download) => {
             let res = model::download(&root);
@@ -558,6 +837,7 @@ pub fn run(mut c: Cli, session: &Compute) -> Result<Value> {
             summary,
             tags,
             recursive,
+            meta,
         } => {
             let res = execute_ingest(
                 session,
@@ -571,6 +851,7 @@ pub fn run(mut c: Cli, session: &Compute) -> Result<Value> {
                     summary_override: summary.as_deref(),
                     tags_override: tags.as_deref(),
                     recursive: *recursive,
+                    meta,
                 },
             );
             let outcome = match &res {
@@ -591,7 +872,6 @@ pub fn run(mut c: Cli, session: &Compute) -> Result<Value> {
         _ => {}
     }
 
-    // Read-only fast path: zero exclusive write lock held during search/get/list!
     if c.cmd.is_read_only() {
         let result = execute_read(session, &db, &root, &c);
         let outcome = match &result {
@@ -602,7 +882,6 @@ pub fn run(mut c: Cli, session: &Compute) -> Result<Value> {
         return result;
     }
 
-    // Prepare file import (streaming hash + content extraction/OCR) outside writer lock.
     let prepared_import = match &c.cmd {
         Command::AddFile { path, reference } => {
             match files::prepare_with_dedup(&db, &root, path, *reference) {
@@ -638,7 +917,6 @@ pub fn run(mut c: Cli, session: &Compute) -> Result<Value> {
     )?;
     tx.commit()?;
 
-    // Post-commit non-blocking vector indexing & parallel edge discovery.
     if let (Ok(value), Some(id)) = (&result, target)
         && matches!(
             c.cmd,
@@ -682,6 +960,9 @@ pub fn error_code(e: &anyhow::Error) -> &'static str {
         "empty_input" => return "empty_input",
         "inference_failed" => return "inference_failed",
         "tokenizer_failed" => return "tokenizer_failed",
+        "invalid_attr" => return "invalid_attr",
+        "invalid_relation" => return "invalid_relation",
+        "invalid_time" => return "invalid_time",
         _ => {}
     }
     if let Some(err) = e.downcast_ref::<rusqlite::Error>() {

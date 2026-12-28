@@ -444,7 +444,7 @@ fn upgrade_feedback_and_conflicts() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        3
+        4
     );
     go(&["update", "1", "--expected-version", "1", "--body", "alpha"]);
     go(&["create", "--title", "v2", "--body", "alpha"]);
@@ -629,6 +629,14 @@ fn exercise_mcp(with_model: bool) {
         "delete_knowledge",
         "unlink",
         "daemon_status",
+        "tag_add",
+        "tag_remove",
+        "tag_rename",
+        "list_tags",
+        "attr_add",
+        "attr_set",
+        "attr_remove",
+        "list_attrs",
     ] {
         assert!(tool_names.contains(&expected), "missing tool {expected}");
     }
@@ -677,4 +685,246 @@ fn exercise_mcp(with_model: bool) {
     if with_model {
         let _ = cli_with_daemon(&tmp).args(["daemon", "stop"]).output();
     }
+}
+
+#[test]
+fn tags_attrs_dedup_open_edges_comments_and_pagination() {
+    let t = tempfile::tempdir().unwrap();
+    let go = |a: &[&str]| call(&t, a);
+
+    // 1. Create with preset optional fields + unlimited custom attrs + duplicate values (silent dedup)
+    let c1 = go(&[
+        "create",
+        "--title",
+        "杭州西湖秋游",
+        "--body",
+        "日落时分在断桥合影",
+        "--tags",
+        "杭州,旅行,杭州,旅行",
+        "--location",
+        "杭州",
+        "--occurred-at",
+        "2025-10-03",
+        "--people",
+        "老婆,老婆",
+        "--topic",
+        "家庭,出游",
+        "--attr",
+        "camera=iPhone 16",
+        "--attr",
+        "CAMERA=iPhone 16",
+        "--attr",
+        "weather=晴天",
+    ]);
+    assert_eq!(c1["id"], 1);
+    assert_eq!(c1["version"], 1);
+
+    let g1 = go(&["get", "1"]);
+    assert_eq!(g1["tag_list"].as_array().unwrap().len(), 2);
+    assert_eq!(g1["attributes"]["location"], serde_json::json!(["杭州"]));
+    assert_eq!(g1["attributes"]["people"], serde_json::json!(["老婆"]));
+    assert_eq!(g1["attributes"]["camera"], serde_json::json!(["iPhone 16"]));
+    assert_eq!(g1["attributes"]["weather"], serde_json::json!(["晴天"]));
+
+    // 2. First-class Tag CRUD (silent dedup, NO version bump!)
+    let ta = go(&["tag", "add", "1", "西湖,杭州,摄影,摄影"]);
+    assert_eq!(ta["added"], 2);
+    assert_eq!(go(&["get", "1"])["version"], 1);
+    let tr = go(&["tag", "remove", "1", "旅行"]);
+    assert_eq!(tr["removed"], 1);
+    let trn = go(&["tag", "rename", "摄影", "拍照"]);
+    assert_eq!(trn["affected_items"], 1);
+    let tags = go(&["tags"]);
+    assert!(tags.to_string().contains("拍照"));
+    assert!(!tags.to_string().contains("摄影"));
+
+    // 3. Custom Attribute CRUD (silent dedup, NO version bump!)
+    let aa = go(&["attr", "add", "1", "lens=24mm", "lens=24mm", "mood=开心"]);
+    assert_eq!(aa["added"], 2);
+    assert_eq!(go(&["get", "1"])["version"], 1);
+    let _ = go(&["attr", "set", "1", "weather", "多云", "多云", "微风"]);
+    let attrs1 = go(&["attrs", "1"]);
+    assert_eq!(attrs1["attributes"]["weather"].as_array().unwrap().len(), 2);
+    let _ = go(&["attr", "remove", "1", "mood"]);
+    assert!(go(&["attrs", "1"])["attributes"].get("mood").is_none());
+
+    // 4. Exact multi-tag intersection (no substring false positive!) & query-less filtered search
+    let _ = go(&[
+        "create",
+        "--title",
+        "老婆档案",
+        "--body",
+        "喜欢抹茶和看海",
+        "--tags",
+        "人物,杭州",
+        "--occurred-at",
+        "2024-06-01",
+    ]);
+    let _ = go(&[
+        "create",
+        "--title",
+        "杭州美食清单",
+        "--body",
+        "片儿川与东坡肉",
+        "--tags",
+        "杭州,西湖",
+        "--occurred-at",
+        "2025-11-15",
+    ]);
+    // Substring `"杭"` must NOT match exact tag `"杭州"`
+    let sub = go(&["search", "--tag", "杭"]);
+    assert_eq!(sub["total_hits"], 0);
+    // Exact multi-tag intersection: `"杭州"` AND `"西湖"` -> items 1 and 3
+    let inter = go(&[
+        "search", "--tag", "杭州", "--tag", "西湖", "--limit", "1", "--offset", "0",
+    ]);
+    assert_eq!(inter["total_hits"], 2);
+    assert_eq!(inter["data"].as_array().unwrap().len(), 1);
+    assert_eq!(inter["has_more"], true);
+    assert_eq!(inter["next_offset"], 1);
+    let page2 = go(&[
+        "search", "--tag", "杭州", "--tag", "西湖", "--limit", "1", "--offset", "1",
+    ]);
+    assert_eq!(page2["data"].as_array().unwrap().len(), 1);
+    assert_eq!(page2["has_more"], false);
+    assert!(page2["next_offset"].is_null());
+
+    // Time range + attr intersection
+    let tf = go(&[
+        "search",
+        "--attr",
+        "location=杭州",
+        "--attr",
+        "people=老婆",
+        "--after",
+        "2025-01-01",
+        "--before",
+        "2025-12-31",
+    ]);
+    assert_eq!(tf["total_hits"], 1);
+    assert_eq!(tf["data"][0]["id"], 1);
+
+    // 5. Comments indexed into FTS5 search
+    let _ = go(&["comment", "2", "--body", "秘制抹茶提拉米苏最爱"]);
+    let cm_hit = go(&["search", "提拉米苏"]);
+    assert_eq!(cm_hit["data"][0]["id"], 2);
+
+    // 6. Open arbitrary relation kinds + weight/note + 1-hop related_preview in search
+    let lk = go(&[
+        "link",
+        "1",
+        "2",
+        "--kind",
+        "depicts",
+        "--weight",
+        "0.95",
+        "--note",
+        "照片主角",
+    ]);
+    assert_eq!(lk["changed"], true);
+    assert_eq!(lk["kind"], "depicts");
+    let lk2 = go(&["link", "1", "3", "--kind", "顺路打卡"]);
+    assert_eq!(lk2["changed"], true);
+    let rels = go(&["related", "1"]);
+    assert_eq!(rels.as_array().unwrap().len(), 2);
+    let depicts = rels
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "depicts")
+        .unwrap();
+    assert_eq!(depicts["note"], "照片主角");
+
+    let hit_with_rel = go(&["search", "断桥"]);
+    assert_eq!(hit_with_rel["data"][0]["id"], 1);
+    let preview = hit_with_rel["data"][0]["related_preview"]
+        .as_array()
+        .unwrap();
+    assert_eq!(preview.len(), 2);
+    assert!(preview.iter().any(|p| p["kind"] == "depicts"));
+
+    // Unlink custom kind
+    let unl = go(&["unlink", "1", "3", "--kind", "顺路打卡"]);
+    assert_eq!(unl["removed"], 1);
+    assert_eq!(go(&["related", "1"]).as_array().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "uses the pinned local Qwen GGUF"]
+fn semantic_threshold_062_and_dismiss_blacklist() {
+    let tmp = tempfile::tempdir().unwrap();
+    let go = |a: &[&str]| {
+        let o = cli_with_daemon(&tmp).args(a).output().unwrap();
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap_or_else(|_| panic!("{o:?}"));
+        assert_eq!(o.status.success(), v.get("error").is_none(), "{o:?}");
+        v
+    };
+    let status = go(&["model", "status"]);
+    let path = std::path::Path::new(status["path"].as_str().unwrap());
+    std::os::unix::fs::symlink(std::env::var_os("MNEMO_TEST_GGUF").unwrap(), path).unwrap();
+
+    // Two Chinese paraphrases (~0.68 cosine) + one unrelated note (~0.20 cosine)
+    go(&[
+        "create",
+        "--title",
+        "订阅价格",
+        "--body",
+        "本产品会员订阅价格为每月二十九元，按月付费可随时取消。",
+    ]);
+    go(&[
+        "create",
+        "--title",
+        "收费标准",
+        "--body",
+        "Pro 套餐收费标准：29元/月，支持随时退订。",
+    ]);
+    go(&[
+        "create",
+        "--title",
+        "家常菜",
+        "--body",
+        "番茄炒蛋先炒蛋再炒番茄，加一点点糖提鲜。",
+    ]);
+    let idx = go(&["model", "index"]);
+    assert!(idx["indexed"].as_i64().unwrap() >= 1, "{idx}");
+
+    // Paraphrases must be linked at 0.62 threshold with real similarity weight; unrelated must not.
+    let rels1 = go(&["related", "1"]);
+    assert_eq!(rels1.as_array().unwrap().len(), 1, "{rels1}");
+    assert_eq!(rels1[0]["origin"], "semantic");
+    assert_eq!(rels1[0]["peer_id"], 2);
+    assert!(rels1[0]["weight"].as_f64().unwrap() >= 0.62);
+    assert_eq!(go(&["related", "3"]).as_array().unwrap().len(), 0);
+
+    // Adding tags & attrs must NOT bump version or invalidate embeddings!
+    go(&["tag", "add", "1", "定价,会员,定价"]);
+    go(&["attr", "add", "1", "region=cn", "region=cn"]);
+    assert_eq!(go(&["get", "1"])["version"], 1);
+    let db = rusqlite::Connection::open(tmp.path().join("数据 目录/ordinary.sqlite3")).unwrap();
+    let emb_cnt: i64 = db
+        .query_row("SELECT count(*) FROM embedding WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(emb_cnt, 1, "tag/attr mutation must not reset embeddings");
+    drop(db);
+
+    // Dismiss auto-generated semantic edge and prove re-indexing will NOT recreate it!
+    let dis = go(&["unlink", "1", "2", "--origin", "semantic"]);
+    assert_eq!(dis["removed"], 1);
+    assert_eq!(dis["dismissed"], true);
+    assert_eq!(go(&["related", "1"]).as_array().unwrap().len(), 0);
+
+    // Force a revision re-index of item 2 and verify dismissed pair (1, 2) stays dismissed.
+    go(&[
+        "--sync-index",
+        "update",
+        "2",
+        "--expected-version",
+        "1",
+        "--body",
+        "Pro 套餐收费标准：29元/月，按月扣费支持随时退订。",
+    ]);
+    assert_eq!(go(&["related", "1"]).as_array().unwrap().len(), 0);
+    let _ = go(&["daemon", "stop"]);
 }

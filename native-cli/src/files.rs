@@ -234,14 +234,14 @@ pub fn add_or_reuse(db: &Connection, root: &Path, s: &str, import: Import) -> Re
     add(db, root, s, import)
 }
 
-pub fn import_meta(import: &Import) -> (String, String, String, String) {
+pub fn import_meta(import: &Import) -> (String, String, String, String, Value) {
     let name = import.name.clone();
     let src = import.source_path.display().to_string();
-    let (mt, text) = match &import.extracted {
-        Some(e) => (e.media_type.clone(), e.text.clone()),
-        None => ("application/octet-stream".into(), String::new()),
+    let (mt, text, meta) = match &import.extracted {
+        Some(e) => (e.media_type.clone(), e.text.clone(), e.metadata.clone()),
+        None => ("application/octet-stream".into(), String::new(), json!({})),
     };
-    (name, src, mt, text)
+    (name, src, mt, text, meta)
 }
 
 pub fn get(db: &Connection, root: &Path, s: &str, id: i64) -> Result<Value> {
